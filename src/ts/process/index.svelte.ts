@@ -27,6 +27,7 @@ import { resolveChatModelBinding, resolveClassicModelId, resolvePresetMaxOutputT
 import { hypaMemoryV3 } from "./memory/hypav3";
 import { getActiveHypaV3Preset } from "./memory/memoryPresets"
 import { resolveModelPresetContextBudget } from "./request/contextBudget"
+import { resolveMainPromptTarget, resolvePromptShaping } from "./request/promptShaping";
 import { getModuleAssets, getModuleLorebooks, getModules, getModuleToggles, getModuleTriggers } from "./modules";
 import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetListHydration";
 import { forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
@@ -408,6 +409,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         ? ChatTokenizer.forPreset(mainBinding.preset, arg.chatAdditonalTokens, presetVisionCapable)
         : new ChatTokenizer(arg.chatAdditonalTokens ?? (mainModel.startsWith('gpt') ? 5 : 3),
             mainModel.startsWith('gpt') ? 'noName' : 'name', mainModel)
+    // Model-dependent prompt shaping (markers, system-prompt merging) for where
+    // the main request goes; a ModelPreset chat never reads the global db.aiModel.
+    const promptShaping = resolvePromptShaping(resolveMainPromptTarget(currentChat))
 
     setGenerationStage(genKey, 1)
     stageTimings.stage1Start = Date.now()
@@ -895,7 +899,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
     let chats:OpenAIChat[] = examples
 
-    if(!mainModel.startsWith('novelai') && !DBState.db?.promptSettings?.trimStartNewChat){
+    if(promptShaping.addStartNewChatMarker && !DBState.db?.promptSettings?.trimStartNewChat){
         chats.push({
             role: 'system',
             content: '[Start a new chat]',
@@ -1006,7 +1010,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 const inlayName = inlay.replace('{{inlayed::', '').replace('{{inlay::', '').replace('}}', '').replace('{{inlayeddata::', '')
                 const inlayData = await getInlayAsset(inlayName)
                 if(inlayData?.type === 'image'){
-                    if(modelinfo.flags.includes(LLMFlags.hasImageInput) || presetVisionCapable){
+                    if(mainBinding.kind === 'modelPreset' ? presetVisionCapable : modelinfo.flags.includes(LLMFlags.hasImageInput)){
                         multimodal.push({
                             type: 'image',
                             base64: inlayData.data,
@@ -1244,7 +1248,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     //continue chat model
-    if(arg.continue && (mainModel.startsWith('claude') || mainModel.startsWith('gpt') || mainModel.startsWith('openrouter') || mainModel.startsWith('reverse_proxy'))){
+    if(arg.continue && promptShaping.addContinueMarker){
         unformated.postEverything.push({
             role: 'system',
             content: '[Continue the last response]'
@@ -1256,7 +1260,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             if(!chat.content.trim() && !(chat.multimodals && chat.multimodals.length > 0)){
                 continue
             }
-            if(!(mainModel.startsWith('gpt') || mainModel.startsWith('claude') || mainModel === 'openrouter' || mainModel === 'reverse_proxy')){
+            if(!promptShaping.mergeSystemPrompts){
                 formated.push(chat)
                 continue
             }

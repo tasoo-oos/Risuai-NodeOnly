@@ -2,7 +2,8 @@ import type { ModelPreset, RegistryTokenizer } from "./preset/types";
 import { resolveWireModelId } from "./preset/adapter/wireInvariants";
 import type { Tiktoken } from "@dqbd/tiktoken";
 import type { Tokenizer } from "@mlc-ai/web-tokenizers";
-import { type character, type Chat, getCurrentCharacter, getDatabase } from "./storage/database.svelte";
+import { type character, type Chat, getCurrentCharacter, getCurrentChat, getDatabase } from "./storage/database.svelte";
+import { resolveChatModelBinding } from "./process/request/modelPresetBinding";
 import type { MultiModal, OpenAIChat } from "./process/index.svelte";
 import { supportsInlayImage } from "./process/files/inlays";
 import { risuChatParser } from "./parser/parser.svelte";
@@ -70,9 +71,40 @@ export async function encodeWithTokenizer(data: string, tokenizerType: string): 
     }
 }
 
+// Tokenizer a ModelPreset's prompt is counted with: the preset override, the
+// profile recommendation, then db.customTokenizer, else an adapter-kind default.
+export function resolvePresetTokenizer(preset: ModelPreset): RegistryTokenizer {
+    const profile = preset.profileSnapshot
+    // The editor stores Auto as an empty string. Skip unknown legacy values too.
+    const choices = [preset.tokenizerOverride, profile.recommendedTokenizer, getDatabase().customTokenizer]
+    return choices.find((value): value is RegistryTokenizer =>
+        tokenizerList.some(([key]) => key === value))
+        ?? (profile.adapterKind === 'google-gemini' ? 'gemma'
+            : profile.adapterKind === 'anthropic-messages' ? 'claude' : 'tik')
+}
+
+async function encodeWithPresetTokenizer(text: string, tokenizer: RegistryTokenizer) {
+    const key = getDatabase().useTokenizerCaching ? 'preset:' + tokenizer + ':' + text : null
+    const cached = key && encodeCache.get(key)
+    if (cached) return cached
+    // Match the custom model path. encodeWithTokenizer('tik') is a separate
+    // public API whose existing cl100k behavior must stay stable.
+    const tokens = tokenizer === 'tik' ? await tikJS(text, 'o200k_base') : await encodeWithTokenizer(text, tokenizer)
+    if (key) encodeCache.set(key, tokens)
+    return tokens
+}
+
 // `modelId`: the classic model to tokenize for — the chat's main model when
 // it differs from the global db.aiModel (a legacy model bound to the slot).
+// Without one, a current chat whose main slot is a ModelPreset counts with that
+// preset's tokenizer instead of the global classic model's.
 export async function encode(data:string, modelId?:string):Promise<(number[]|Uint32Array|Int32Array)>{
+    if(!modelId){
+        const mainBinding = resolveChatModelBinding(getCurrentChat(), 'model');
+        if(mainBinding.kind === 'modelPreset'){
+            return encodeWithPresetTokenizer(data, resolvePresetTokenizer(mainBinding.preset));
+        }
+    }
     const db = getDatabase();
     const aiModel = modelId || db.aiModel;
     const modelInfo = getModelInfo(aiModel);
@@ -378,12 +410,7 @@ export class ChatTokenizer {
         catch { modelId = profile.modelId || '' }
         const gpt = modelId.startsWith('gpt')
         const counter = new ChatTokenizer(additionalTokens ?? (gpt ? 5 : 3), gpt ? 'noName' : 'name')
-        // The editor stores Auto as an empty string. Skip unknown legacy values too.
-        const choices = [preset.tokenizerOverride, profile.recommendedTokenizer, getDatabase().customTokenizer]
-        counter.presetTokenizer = choices.find((value): value is RegistryTokenizer =>
-            tokenizerList.some(([key]) => key === value))
-            ?? (profile.adapterKind === 'google-gemini' ? 'gemma'
-                : profile.adapterKind === 'anthropic-messages' ? 'claude' : 'tik')
+        counter.presetTokenizer = resolvePresetTokenizer(preset)
         counter.presetVision = vision
         return counter
     }
@@ -391,14 +418,7 @@ export class ChatTokenizer {
     private async countText(text: string) {
         const tokenizer = this.presetTokenizer
         if (!tokenizer) return (await encode(text, this.modelId)).length
-        const key = getDatabase().useTokenizerCaching ? 'preset:' + tokenizer + ':' + text : null
-        const cached = key && encodeCache.get(key)
-        if (cached) return cached.length
-        // Match the custom model path. encodeWithTokenizer('tik') is a separate
-        // public API whose existing cl100k behavior must stay stable.
-        const tokens = tokenizer === 'tik' ? await tikJS(text, 'o200k_base') : await encodeWithTokenizer(text, tokenizer)
-        if (key) encodeCache.set(key, tokens)
-        return tokens.length
+        return (await encodeWithPresetTokenizer(text, tokenizer)).length
     }
 
     // `modelId`: the classic model the counted prompt is sent to; defaults to
