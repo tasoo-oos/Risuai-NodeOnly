@@ -1,3 +1,4 @@
+import type { AdapterUsage } from 'src/ts/preset/adapter'
 import type { requestDataResponse } from './request'
 
 export type ProviderJobState =
@@ -16,7 +17,10 @@ export interface ProviderJobStatus {
 }
 
 export type ProviderJobResult =
-    | { type: 'success'; result: string }
+    // Provider-reported usage rides on a successful result so the status
+    // channel can show prompt/cached counts for provider jobs (Anthropic
+    // batch), whose usage is only known when the job finishes.
+    | { type: 'success'; result: string; usage?: AdapterUsage }
     | { type: 'fail'; result: string }
     | { type: 'canceled'; result?: string }
 

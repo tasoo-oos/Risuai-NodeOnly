@@ -1,4 +1,4 @@
-import { addBadge, endStatus, markPhase } from 'src/ts/status/requestStatus'
+import { addBadge, endStatus, markPhase, toStatusUsage } from 'src/ts/status/requestStatus'
 import type { ProviderJobResult, ProviderJobStatus, ProviderRequestJob } from './providerJob'
 import { decorateJob } from './providerJob'
 import { safeStatus } from './safeStatus'
@@ -59,7 +59,9 @@ export function wrapAnthropicBatchStatusJob(job: ProviderRequestJob, genId: stri
         if (result.type === 'success') {
             safeStatus(() => {
                 publishAnthropicBatchStatus(genId, { state: 'succeeded' })
-                endStatus(genId, 'done', { now: Date.now() })
+                // A batch reports prompt/cache usage only in its results JSONL;
+                // the job carries it on the success result for the toast row.
+                endStatus(genId, 'done', { now: Date.now(), usage: toStatusUsage(result.usage) })
             })
         } else if (result.type === 'canceled') {
             safeStatus(() => publishAnthropicBatchStatus(genId, { state: 'canceled', message: result.result }))

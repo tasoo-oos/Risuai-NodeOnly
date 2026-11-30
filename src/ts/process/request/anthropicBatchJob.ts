@@ -253,7 +253,7 @@ export class AnthropicBatchJob implements ProviderRequestJob {
     async wait(options: { signal?: AbortSignal | null; onStatus?: (status: ProviderJobStatus) => void } = {}): Promise<ProviderJobResult> {
         const response = await this.waitForResponse(options)
         if (response.type !== 'success') return response
-        return { type: 'success', result: formatAnthropicResponse(response.response) }
+        return { type: 'success', result: formatAnthropicResponse(response.response), usage: response.response.usage }
     }
 
     async waitForResponse(options: { signal?: AbortSignal | null; onStatus?: (status: ProviderJobStatus) => void } = {}): Promise<AnthropicBatchMessageResult> {

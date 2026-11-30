@@ -47,8 +47,7 @@ import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./mod
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
-    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, markPhase,
-    type EndStatusUsage,
+    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, markPhase, toStatusUsage,
     type RequestKind,
 } from "src/ts/status/requestStatus";
 import type { ProviderJobResult, ProviderJobStatus, ProviderRequestJob } from './providerJob';
@@ -702,18 +701,6 @@ function safeStatus(fn: () => void): void {
     try { fn() } catch (e) { console.error('[ModelPreset] status publish failed', e) }
 }
 
-// Provider usage → status toast usage. Prompt/cached counts ride along so the
-// toast can show cache hits for every provider (implicit and explicit caching
-// alike), not just the explicit Gemini context cache.
-function toStatusUsage(usage: AdapterUsage | undefined): EndStatusUsage | undefined {
-    if (!usage) return undefined
-    return {
-        responseTokens: usage.completionTokens,
-        inputTokens: usage.promptTokens,
-        cachedTokens: usage.cachedTokens,
-    }
-}
-
 function toLogUsage(usage: AdapterUsage | undefined): RequestLogUsage | undefined {
     if (!usage) return undefined
     return {
@@ -901,6 +888,9 @@ function createAnthropicPresetBatchToolLoopJob(options: {
         wait: async (waitOptions = {}): Promise<ProviderJobResult> => {
             let first = true
             let lastFailure: ProviderJobResult | undefined
+            // Usage of the last batch message in the tool loop: the status toast
+            // shows the final turn's prompt/cache counts, like a plain request.
+            let lastUsage: AdapterUsage | undefined
             try {
                 const result = await runToolLoop(options.initialMessages, {
                     maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
@@ -957,6 +947,7 @@ function createAnthropicPresetBatchToolLoopJob(options: {
                             }
                             throw new Error(response.result ?? 'Anthropic batch did not complete successfully')
                         }
+                        lastUsage = response.response.usage
                         return response.response
                     },
                     executeTool: async (call) => {
@@ -975,7 +966,7 @@ function createAnthropicPresetBatchToolLoopJob(options: {
                         return { text: executed.text, encoded }
                     },
                 })
-                return { type: 'success', result }
+                return { type: 'success', result, usage: lastUsage }
             } catch (err) {
                 if (lastFailure) return lastFailure
                 return { type: 'fail', result: err instanceof Error ? err.message : String(err) }

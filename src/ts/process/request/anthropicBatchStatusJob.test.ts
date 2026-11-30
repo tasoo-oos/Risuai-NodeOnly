@@ -138,4 +138,25 @@ describe('wrapAnthropicBatchStatusJob', () => {
         expect(entry.phase).toBe('done')
         expect(entry.badges).toContainEqual({ key: 'batch', text: 'Anthropic batch completed', tone: 'success' })
     })
+
+    test('passes the batch result usage into the terminal status entry', async () => {
+        startStatus('g1', { kind: 'main', label: 'preset', phase: 'waiting', now: 0 })
+        const job = makeJob({ state: 'submitted' }, async (options) => {
+            options?.onStatus?.({ state: 'succeeded' })
+            return {
+                type: 'success',
+                result: 'done',
+                usage: { promptTokens: 1200, completionTokens: 40, cachedTokens: 900 },
+            }
+        })
+
+        const result = await wrapAnthropicBatchStatusJob(job, 'g1').wait()
+
+        const entry = get(requestStatuses).get('g1')!
+        expect(result).toMatchObject({ type: 'success', result: 'done' })
+        expect(entry.phase).toBe('done')
+        expect(entry.inputTokens).toBe(1200)
+        expect(entry.cachedTokens).toBe(900)
+        expect(entry.responseTokens).toBe(40)
+    })
 })

@@ -464,7 +464,13 @@ describe('Anthropic preset batch jobs', () => {
         // A repeated wait must not produce a second result row.
         await submitted.job.wait()
 
-        expect(result).toEqual({ type: 'success', result: 'Logged final text' })
+        // The batch's final usage rides on the success result: the status
+        // channel uses it for the prompt/cached row (see toStatusUsage).
+        expect(result).toMatchObject({
+            type: 'success',
+            result: 'Logged final text',
+            usage: { promptTokens: 11, completionTokens: 7 },
+        })
         expect(calls.some((call) => call.url.endsWith('/cancel'))).toBe(true)
         expect(calls.some((call) => call.url.endsWith('/msgbatch_123') && call.method === 'GET')).toBe(true)
         expect(logs).toHaveLength(2)

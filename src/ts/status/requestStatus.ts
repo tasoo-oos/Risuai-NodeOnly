@@ -1,4 +1,5 @@
 import { writable, get } from "svelte/store"
+import type { AdapterUsage } from "src/ts/preset/adapter"
 
 // Request Status Channel — a surface-agnostic store that request producers
 // publish to (phase/tokens/badges) and a renderer subscribes to. Decouples the
@@ -271,6 +272,20 @@ export interface EndStatusUsage {
     responseTokens?: number
     inputTokens?: number
     cachedTokens?: number
+}
+
+// Provider usage → status entry usage. Prompt/cached counts ride along so the
+// toast can show cache hits for every provider (implicit and explicit caching
+// alike), not just the explicit Gemini context cache. Shared by the streaming
+// model-preset path and the Anthropic batch job path, which obtain the usage
+// from different places (a stream's last chunk vs. a batch result's JSONL).
+export function toStatusUsage(usage: AdapterUsage | undefined): EndStatusUsage | undefined {
+    if (!usage) return undefined
+    return {
+        responseTokens: usage.completionTokens,
+        inputTokens: usage.promptTokens,
+        cachedTokens: usage.cachedTokens,
+    }
 }
 
 export function endStatus(
