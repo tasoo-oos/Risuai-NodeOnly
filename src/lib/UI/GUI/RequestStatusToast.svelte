@@ -8,7 +8,8 @@
     // Layout (left color bar = phase):
     //   row1: ●dot  phase(bold)  [kind chip]  elapsed ........ output N (right)
     //   row2: model · think N · tok/s   (dim detail; 0/empty hidden)
-    //   row3+: cache/search/tool badges (future)
+    //   row3: in N · cached N (P%)      (provider usage; once the request ends)
+    //   row4+: search/tool badges (future)
     import { onMount } from 'svelte'
     import { toast } from 'svelte-sonner'
     import { requestStatuses, clearStatus, isTerminalPhase, type RequestPhase, type RequestKind } from 'src/ts/status/requestStatus'
@@ -92,6 +93,24 @@
         return parts.join(' · ')
     })
 
+    // Prompt usage row: input total and the cached subset with its hit ratio.
+    // Only provider-reported values are shown; a provider that omits the cache
+    // field gets just the input count rather than a guessed "0".
+    const usage = $derived.by(() => {
+        const e = entry
+        if (!e || (e.inputTokens === undefined && e.cachedTokens === undefined)) return null
+        const cached = e.cachedTokens
+        const pct = cached !== undefined && e.inputTokens
+            ? Math.round((cached / e.inputTokens) * 100)
+            : undefined
+        return {
+            input: e.inputTokens !== undefined ? fmt(e.inputTokens) : undefined,
+            cached: cached !== undefined ? fmt(cached) : undefined,
+            pct,
+            hit: (cached ?? 0) > 0,
+        }
+    })
+
     const spinning = $derived(entry ? !isTerminalPhase(entry.phase) && entry.phase !== 'stalled' : false)
 
     // Manual dismiss: clear the store entry and the sonner toast. Late phase
@@ -135,6 +154,16 @@
                 <div class="rs-detail rs-error truncate">{entry.error} · {entry.label}</div>
             {:else if detail}
                 <div class="rs-detail truncate">{detail}</div>
+            {/if}
+
+            {#if usage}
+                <div class="rs-detail rs-usage truncate">
+                    {#if usage.input !== undefined}<span>{rs?.inputTokens ?? 'in'} <b>{usage.input}</b></span>{/if}
+                    {#if usage.input !== undefined && usage.cached !== undefined}<span class="rs-sep">·</span>{/if}
+                    {#if usage.cached !== undefined}
+                        <span class:rs-cache-hit={usage.hit}>{rs?.cachedTokens ?? 'cached'} <b>{usage.cached}</b>{usage.pct !== undefined ? ` (${usage.pct}%)` : ''}</span>
+                    {/if}
+                </div>
             {/if}
 
             {#each entry.badges as badge (badge.key)}
@@ -199,6 +228,9 @@
 
     .rs-detail { font-size: 12px; color: var(--risu-theme-textcolor2); margin-top: 3px; }
     .rs-error { color: var(--risu-theme-draculared); }
+    .rs-usage b { color: var(--risu-theme-textcolor); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .rs-sep { margin: 0 4px; }
+    .rs-cache-hit, .rs-cache-hit b { color: var(--risu-theme-success); }
     .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     .rs-badge-row { font-size: 12px; color: var(--risu-theme-textcolor2); margin-top: 5px; }

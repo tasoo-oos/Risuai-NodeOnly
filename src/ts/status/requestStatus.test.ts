@@ -222,6 +222,22 @@ describe('publish API', () => {
         expect(e.thinkingTokens).toBe(3)
     })
 
+    it('endStatus records provider prompt and cached token counts', () => {
+        startStatus('g1', { kind: 'main', label: 'x', now: 0 })
+        endStatus('g1', 'done', { now: 100, usage: { inputTokens: 12000, cachedTokens: 9000 } })
+        const e = get(requestStatuses).get('g1')!
+        expect(e.inputTokens).toBe(12000)
+        expect(e.cachedTokens).toBe(9000)
+    })
+
+    it('endStatus leaves prompt counts unset when usage omits them', () => {
+        startStatus('g1', { kind: 'main', label: 'x', now: 0 })
+        endStatus('g1', 'done', { now: 100, usage: { responseTokens: 5 } })
+        const e = get(requestStatuses).get('g1')!
+        expect(e.inputTokens).toBeUndefined()
+        expect(e.cachedTokens).toBeUndefined()
+    })
+
     it('markPhase does not regress out of a terminal phase', () => {
         startStatus('g1', { kind: 'main', label: 'x', now: 0 })
         endStatus('g1', 'done', { now: 10 })
