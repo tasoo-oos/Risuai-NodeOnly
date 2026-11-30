@@ -45,6 +45,11 @@ export interface RequestStatusEntry {
     thinkingTokens: number
     responseTokens: number
     tokPerSec: number
+    // Provider-reported prompt usage, known only once the request ends (the
+    // final usage chunk / response body). cachedTokens is a SUBSET of
+    // inputTokens (see AdapterUsage). Undefined = provider did not report it.
+    inputTokens?: number
+    cachedTokens?: number
     startedAt: number
     lastChunkAt: number                    // for stall detection
     endedAt?: number                       // set by endStatus; freezes total elapsed time
@@ -260,6 +265,8 @@ export function addBadge(id: string, badge: StatusBadge): void {
 export interface EndStatusUsage {
     thinkingTokens?: number
     responseTokens?: number
+    inputTokens?: number
+    cachedTokens?: number
 }
 
 export function endStatus(
@@ -284,6 +291,8 @@ export function endStatus(
             endedAt: opts.now,
             thinkingTokens: opts.usage?.thinkingTokens ?? e.thinkingTokens,
             responseTokens: opts.usage?.responseTokens ?? e.responseTokens,
+            inputTokens: opts.usage?.inputTokens ?? e.inputTokens,
+            cachedTokens: opts.usage?.cachedTokens ?? e.cachedTokens,
             error: opts.error ?? e.error,
             tokPerSec: 0,
         }

@@ -2535,7 +2535,8 @@ export const languageChineseTraditional = {
         "outputTokens": "輸出",
         "thinkingTokensLabel": "思考",
         "tokensPerSec": "Token／秒",
-        "cacheHit": "快取命中 · {n} Token",
+        "inputTokens": "輸入",
+        "cachedTokens": "快取",
     },
 
     "deactivateCharacterLostChats": (name: string, count: number, list: string) =>

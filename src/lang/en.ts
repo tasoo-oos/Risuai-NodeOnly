@@ -2556,7 +2556,8 @@ export const languageEnglish = {
         outputTokens: "out",
         thinkingTokensLabel: "think",
         tokensPerSec: "tok/s",
-        cacheHit: "Cache hit · {n} tokens",
+        inputTokens: "in",
+        cachedTokens: "cached",
     },
 
     settingActionAdd: "Add",
