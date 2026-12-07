@@ -44,18 +44,20 @@ import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./mod
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
-    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge,
+    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, clearStatus,
     type RequestKind,
 } from "src/ts/status/requestStatus";
 import type { ProviderBatchJob, ProviderRequestJob } from './providerJob';
 import { decorateJob, resolveRequestJob } from './providerJob';
-import { DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS, previewAnthropicBatchRequest, submitAnthropicBatchJob } from './anthropicBatchJob';
-import { createBatchRequestLogger, type BatchRequestLog } from './batchRequestLog';
+import { DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS, anthropicBatchBaseUrl, anthropicBatchSubmitBody, previewAnthropicBatchRequest, submitAnthropicBatchJob } from './anthropicBatchJob';
+import { createBatchRequestLogger, emitBatchRequestLog, type BatchRequestLog } from './batchRequestLog';
 import {
     DEFAULT_VERTEX_BATCH_TIMEOUT_MS, createVertexBatchAuthHeaders, previewVertexGeminiBatchRequest,
     resolveVertexGeminiBatchTarget, submitVertexGeminiBatchJob,
     type VertexBatchAuthHeaders, type VertexGeminiBatchTarget,
 } from './vertexGeminiBatchJob';
+import { ServerBatchJob, createServerBatchJob, type ServerBatchSubmitLog } from './serverBatchJob';
+import { chatGenKey, markBatchWait } from 'src/ts/process/generationState';
 import { BATCH_STATUS_ABANDON_GRACE_MS, wrapBatchStatusJob } from './batchStatusJob';
 import { createPresetBatchToolLoopJob } from './presetBatchToolLoop';
 import { requestStatusText } from './requestStatusText';
@@ -773,7 +775,13 @@ export interface PresetBatchJobResponseOptions {
     abortSignal?: AbortSignal | null
     /** How long the status toast keeps waiting before it gives up on the job. */
     abandonAfterMs: number
-    submit: () => Promise<{ ok: true, job: ProviderBatchJob } | { ok: false, error: string }>
+    submit: () => Promise<
+        | { ok: true, job: ProviderBatchJob }
+        | { ok: false, error: string }
+        // The durable server-side batch endpoint is absent (older server).
+        // Clear the transient status and let the caller use the browser path.
+        | { ok: false, unavailable: true }
+    >
     /** Wraps the job in the provider's tool loop when the request has tools. */
     wrapToolLoop?: (firstJob: ProviderBatchJob) => ProviderRequestJob
 }
@@ -781,8 +789,9 @@ export interface PresetBatchJobResponseOptions {
 // Shared by every provider's batch path (Anthropic Message Batches, Vertex
 // batch prediction): owns the status badge lifecycle around the submit call
 // and the abort-before/after-submit handling. Providers supply only their
-// submit() and, when tools are enabled, a tool-loop factory.
-export async function createPresetBatchJobResponse(options: PresetBatchJobResponseOptions): Promise<requestDataResponse> {
+// submit() and, when tools are enabled, a tool-loop factory. Returns null only
+// when the caller should fall back to the browser-side batch path.
+export async function createPresetBatchJobResponse(options: PresetBatchJobResponseOptions): Promise<requestDataResponse | null> {
     const { preset, wireModel, status, abortSignal } = options
     if (status?.report) {
         safeStatus(() => {
@@ -814,8 +823,23 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
         }
         return { type: 'fail', result: 'Aborted', model: wireModel, modelLabel: preset.name }
     }
-    const submission = await options.submit()
+    // A batch submit can take longer than STOP_GRACE_MS (Vertex: OAuth +
+    // upload + job create). Mark the chat as batch-waiting for the duration so
+    // Stop does not force-release a send whose server job is still being
+    // created. The waiting send re-marks it for the poll phase.
+    const submitChatKey = options.chatId ? chatGenKey(options.chatId) : undefined
+    if (submitChatKey) markBatchWait(submitChatKey, true)
+    let submission: Awaited<ReturnType<PresetBatchJobResponseOptions['submit']>>
+    try {
+        submission = await options.submit()
+    } finally {
+        if (submitChatKey) markBatchWait(submitChatKey, false)
+    }
     if (submission.ok === false) {
+        if ('unavailable' in submission) {
+            if (status?.report) safeStatus(() => clearStatus(status.genId))
+            return null
+        }
         if (status?.report) {
             const outcome = abortSignal?.aborted ? 'aborted' : 'failed'
             safeStatus(() => {
@@ -865,6 +889,162 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
     }
 }
 
+type PresetBatchSubmitOutcome =
+    | { ok: true, job: ProviderBatchJob, submit?: ServerBatchSubmitLog }
+    | { ok: false, error: string, submit?: ServerBatchSubmitLog }
+    | { ok: false, unavailable: true }
+
+// Emit the provider-acknowledgement row for a durable server-side batch. The
+// server returns the status/body it saw; the request headers/body are the
+// client's (they are never persisted with the job).
+function emitServerBatchSubmitLog(
+    outcome: PresetBatchSubmitOutcome,
+    onRequestLog: ((entry: BatchRequestLog) => void) | undefined,
+    context: { url: string, headers: Record<string, string>, body: string },
+): void {
+    if ('unavailable' in outcome) return
+    const submit = outcome.submit
+    emitBatchRequestLog(onRequestLog, {
+        phase: 'submit',
+        startedAt: submit?.startedAt ?? Date.now(),
+        durationMs: submit?.durationMs ?? 0,
+        url: submit?.url ?? context.url,
+        method: 'POST',
+        requestHeaders: context.headers,
+        requestBody: context.body,
+        status: submit?.status,
+        success: submit?.success ?? outcome.ok,
+        aborted: false,
+        responseBody: submit?.responseBody,
+        responseType: submit?.responseType,
+        errorMessage: submit?.error ?? (outcome.ok === false && 'error' in outcome ? outcome.error : undefined),
+    })
+}
+
+// The server needs the raw service-account JSON to mint a fresh access token
+// for the whole life of the job (the browser's ~1 h token would expire while
+// a multi-day Vertex batch is still running).
+function isServiceAccountJson(value: unknown): value is string {
+    if (typeof value !== 'string' || !value.trim().startsWith('{')) return false
+    try {
+        const parsed = JSON.parse(value) as { type?: unknown, client_email?: unknown, private_key?: unknown }
+        return parsed?.type === 'service_account'
+            && typeof parsed.client_email === 'string'
+            && typeof parsed.private_key === 'string'
+    } catch {
+        return false
+    }
+}
+
+async function submitAnthropicBatchOnServer(args: {
+    prepared: Awaited<ReturnType<typeof prepareAnthropicChatRequest>>
+    chatId: string
+    generationId: string
+    wireModel: string
+    preset: ModelPreset
+    arg: RequestDataArgumentExtended
+    onRequestLog?: (entry: BatchRequestLog) => void
+}): Promise<{ outcome: PresetBatchSubmitOutcome, logContext: { url: string, headers: Record<string, string>, body: string } }> {
+    const customId = uuidv4()
+    const batchUrl = anthropicBatchBaseUrl(args.prepared.url)
+    const body = anthropicBatchSubmitBody(args.prepared, customId)
+    const result = await createServerBatchJob({
+        provider: 'anthropic',
+        chatId: args.chatId,
+        generationId: args.generationId,
+        adapterKind: 'anthropic-messages',
+        model: args.wireModel,
+        modelLabel: args.preset.name,
+        inputTokens: args.arg.generationInfo?.inputTokens,
+        outputTokens: args.arg.generationInfo?.outputTokens,
+        maxContext: args.arg.generationInfo?.maxContext,
+        timeoutMs: DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS,
+        customId,
+        batchUrl,
+        headers: args.prepared.headers,
+        body,
+    })
+    const logContext = { url: batchUrl, headers: args.prepared.headers, body }
+    let outcome: PresetBatchSubmitOutcome
+    if (result.kind === 'unavailable') {
+        outcome = { ok: false, unavailable: true }
+    } else if (result.kind === 'error') {
+        outcome = { ok: false, error: result.error, submit: result.submit }
+    } else {
+        outcome = {
+            ok: true,
+            submit: result.submit,
+            job: new ServerBatchJob(result.jobId, 'anthropic-messages', {
+                provider: 'anthropic',
+                adapterKind: 'anthropic-messages',
+                onRequestLog: args.onRequestLog,
+                requestLog: { batchUrl, requestHeaders: args.prepared.headers, requestBody: body },
+            }),
+        }
+    }
+    emitServerBatchSubmitLog(outcome, args.onRequestLog, logContext)
+    return { outcome, logContext }
+}
+
+async function submitVertexBatchOnServer(args: {
+    prepared: GeminiPreparedRequest
+    target: VertexGeminiBatchTarget
+    credential: AdapterCredential | undefined
+    chatId: string
+    generationId: string
+    wireModel: string
+    preset: ModelPreset
+    arg: RequestDataArgumentExtended
+    onRequestLog?: (entry: BatchRequestLog) => void
+}): Promise<PresetBatchSubmitOutcome | null> {
+    if (!isServiceAccountJson(args.credential?.apiKey)) return null
+    const customId = uuidv4()
+    const preview = previewVertexGeminiBatchRequest(args.prepared, args.target, customId)
+    const requestBody = JSON.stringify({ job: preview.body, input: preview.input })
+    const result = await createServerBatchJob({
+        provider: 'vertex-gemini',
+        chatId: args.chatId,
+        generationId: args.generationId,
+        adapterKind: 'google-gemini',
+        model: args.wireModel,
+        modelLabel: args.preset.name,
+        inputTokens: args.arg.generationInfo?.inputTokens,
+        outputTokens: args.arg.generationInfo?.outputTokens,
+        maxContext: args.arg.generationInfo?.maxContext,
+        timeoutMs: DEFAULT_VERTEX_BATCH_TIMEOUT_MS,
+        customId,
+        apiRoot: args.target.endpoint.apiRoot,
+        jobsUrl: args.target.endpoint.jobsUrl,
+        modelPath: args.target.modelPath,
+        output: args.target.output,
+        body: args.prepared.body,
+        serviceAccountJson: args.credential.apiKey,
+    })
+    let outcome: PresetBatchSubmitOutcome
+    if (result.kind === 'unavailable') {
+        outcome = { ok: false, unavailable: true }
+    } else if (result.kind === 'error') {
+        outcome = { ok: false, error: result.error, submit: result.submit }
+    } else {
+        outcome = {
+            ok: true,
+            submit: result.submit,
+            job: new ServerBatchJob(result.jobId, 'google-gemini', {
+                provider: 'vertex-gemini',
+                adapterKind: 'google-gemini',
+                onRequestLog: args.onRequestLog,
+                requestLog: { batchUrl: args.target.endpoint.jobsUrl, requestHeaders: preview.headers, requestBody },
+            }),
+        }
+    }
+    emitServerBatchSubmitLog(outcome, args.onRequestLog, {
+        url: args.target.endpoint.jobsUrl,
+        headers: preview.headers,
+        body: requestBody,
+    })
+    return outcome
+}
+
 async function createAnthropicPresetBatchJob(
     preset: ModelPreset,
     options: AdapterChatOptions,
@@ -876,7 +1056,9 @@ async function createAnthropicPresetBatchJob(
     chatId?: string,
     status?: { report: boolean, genId: string, kind: RequestKind },
     onRequestLog?: (entry: BatchRequestLog) => void,
-): Promise<requestDataResponse> {
+    serverBatch = false,
+    onServerBatchUsed?: () => void,
+): Promise<requestDataResponse | null> {
     const hasTools = !!options.tools && options.tools.length > 0
     return createPresetBatchJobResponse({
         preset,
@@ -885,15 +1067,32 @@ async function createAnthropicPresetBatchJob(
         status,
         abortSignal: options.abortSignal,
         abandonAfterMs: DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS + BATCH_STATUS_ABANDON_GRACE_MS,
-        submit: () => submitAnthropicBatchJob({
-            prepared,
-            fetchImpl,
-            // Do not abort the create-batch transport with the UI signal: Anthropic may
-            // accept the batch but the aborted response would lose the provider batch id,
-            // leaving us unable to submit /cancel. Let creation return an id, then cancel.
-            customId: uuidv4(),
-            onRequestLog,
-        }),
+        submit: async () => {
+            if (serverBatch && chatId) {
+                const { outcome } = await submitAnthropicBatchOnServer({
+                    prepared,
+                    chatId,
+                    generationId: status?.genId ?? arg.chatId ?? '',
+                    wireModel,
+                    preset,
+                    arg,
+                    onRequestLog,
+                })
+                if (!('unavailable' in outcome)) onServerBatchUsed?.()
+                return outcome
+            }
+            const submitted = await submitAnthropicBatchJob({
+                prepared,
+                fetchImpl,
+                // Do not abort the create-batch transport with the UI signal: Anthropic may
+                // accept the batch but the aborted response would lose the provider batch id,
+                // leaving us unable to submit /cancel. Let creation return an id, then cancel.
+                customId: uuidv4(),
+                onRequestLog,
+            })
+            if ('error' in submitted) return { ok: false as const, error: submitted.error }
+            return { ok: true as const, job: submitted.job }
+        },
         wrapToolLoop: hasTools
             ? (firstJob) => createPresetBatchToolLoopJob({
                 firstJob,
@@ -959,7 +1158,9 @@ async function createVertexPresetBatchJob(
     chatId?: string,
     status?: { report: boolean, genId: string, kind: RequestKind },
     onRequestLog?: (entry: BatchRequestLog) => void,
-): Promise<requestDataResponse> {
+    serverBatch = false,
+    onServerBatchUsed?: () => void,
+): Promise<requestDataResponse | null> {
     const hasTools = !!options.tools && options.tools.length > 0
     return createPresetBatchJobResponse({
         preset,
@@ -968,16 +1169,39 @@ async function createVertexPresetBatchJob(
         status,
         abortSignal: options.abortSignal,
         abandonAfterMs: DEFAULT_VERTEX_BATCH_TIMEOUT_MS + BATCH_STATUS_ABANDON_GRACE_MS,
-        submit: () => submitVertexGeminiBatchJob({
-            body: prepared.body,
-            target,
-            authHeaders,
-            fetchImpl,
-            // Like Anthropic: do not abort creation with the UI signal, or a
-            // canceled submit could accept a job whose id we never learned.
-            customId: uuidv4(),
-            onRequestLog,
-        }),
+        submit: async () => {
+            if (serverBatch && chatId) {
+                const outcome = await submitVertexBatchOnServer({
+                    prepared,
+                    target,
+                    credential,
+                    chatId,
+                    generationId: status?.genId ?? arg.chatId ?? '',
+                    wireModel,
+                    preset,
+                    arg,
+                    onRequestLog,
+                })
+                // The browser path remains the fallback when the preset's
+                // credential is not a raw service-account JSON (or the server
+                // lacks the endpoint): a restartable server job could not mint
+                // a fresh token, but the browser can still run this batch.
+                if (outcome && !('unavailable' in outcome)) onServerBatchUsed?.()
+                if (outcome) return outcome
+            }
+            const submitted = await submitVertexGeminiBatchJob({
+                body: prepared.body,
+                target,
+                authHeaders,
+                fetchImpl,
+                // Like Anthropic: do not abort creation with the UI signal, or a
+                // canceled submit could accept a job whose id we never learned.
+                customId: uuidv4(),
+                onRequestLog,
+            })
+            if ('error' in submitted) return { ok: false as const, error: submitted.error }
+            return { ok: true as const, job: submitted.job }
+        },
         wrapToolLoop: hasTools
             ? (firstJob) => createPresetBatchToolLoopJob<GeminiPreparedRequest>({
                 firstJob,
@@ -1297,6 +1521,33 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 false,
             )
             if (shouldUsePreparedAnthropicPresetBatch(preset, prepared)) {
+                const batchLogger = createBatchRequestLogger({
+                    source: logSource,
+                    genId,
+                    model: wireModel,
+                    provider: preset.profileSnapshot.providerBaseId,
+                    route: () => batchRoute,
+                })
+                // Server-side batches (toggle ON, no tools) survive a refresh
+                // and keep polling/cancelling without the tab. Older servers
+                // (or an unavailable endpoint) fall back to the browser path.
+                if (useServerJob && arg.realChatId) {
+                    const serverResponse = await createAnthropicPresetBatchJob(
+                        preset,
+                        batchOptions,
+                        credential,
+                        batchFetchImpl,
+                        arg,
+                        prepared,
+                        wireModel,
+                        arg.realChatId,
+                        { report: reportStatus, genId, kind: statusKind },
+                        batchLogger,
+                        true,
+                        () => { batchRoute = 'job' },
+                    )
+                    if (serverResponse) return serverResponse
+                }
                 return await createAnthropicPresetBatchJob(
                     preset,
                     batchOptions,
@@ -1307,13 +1558,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     wireModel,
                     arg.realChatId,
                     { report: reportStatus, genId, kind: statusKind },
-                    createBatchRequestLogger({
-                        source: logSource,
-                        genId,
-                        model: wireModel,
-                        provider: preset.profileSnapshot.providerBaseId,
-                        route: () => batchRoute,
-                    }),
+                    batchLogger,
                 )
             }
         }
@@ -1337,6 +1582,33 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     prepared.modelId,
                     readVertexBatchOutputUri(preset),
                 )
+                const batchLogger = createBatchRequestLogger({
+                    source: logSource,
+                    genId,
+                    model: wireModel,
+                    provider: preset.profileSnapshot.providerBaseId,
+                    route: () => batchRoute,
+                })
+                const authHeaders = createVertexBatchAuthHeaders(preset, credential)
+                if (useServerJob && arg.realChatId) {
+                    const serverResponse = await createVertexPresetBatchJob(
+                        preset,
+                        batchOptions,
+                        credential,
+                        batchFetchImpl,
+                        arg,
+                        prepared,
+                        target,
+                        wireModel,
+                        authHeaders,
+                        arg.realChatId,
+                        { report: reportStatus, genId, kind: statusKind },
+                        batchLogger,
+                        true,
+                        () => { batchRoute = 'job' },
+                    )
+                    if (serverResponse) return serverResponse
+                }
                 return await createVertexPresetBatchJob(
                     preset,
                     batchOptions,
@@ -1346,16 +1618,10 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     prepared,
                     target,
                     wireModel,
-                    createVertexBatchAuthHeaders(preset, credential),
+                    authHeaders,
                     arg.realChatId,
                     { report: reportStatus, genId, kind: statusKind },
-                    createBatchRequestLogger({
-                        source: logSource,
-                        genId,
-                        model: wireModel,
-                        provider: preset.profileSnapshot.providerBaseId,
-                        route: () => batchRoute,
-                    }),
+                    batchLogger,
                 )
             }
         }

@@ -64,11 +64,14 @@ function isDotSegment(segment: string): boolean {
     return segment === '.' || segment === '..'
 }
 
-/** Poll interval schedule after submit: 10 s, then 30 s, then 60 s. */
-export function vertexBatchPollDelayMs(elapsedMs: number): number {
-    if (elapsedMs < 5 * 60 * 1000) return 10_000
-    if (elapsedMs < 30 * 60 * 1000) return 30_000
-    return 60_000
+/**
+ * Poll interval after submit: CONSTANT. A long-running batch is polled at the
+ * same cadence as a short one (no growing backoff), which keeps status
+ * transitions and cancellation confirmation latency predictable.
+ */
+export const VERTEX_BATCH_POLL_MS = 10_000
+export function vertexBatchPollDelayMs(_elapsedMs: number): number {
+    return VERTEX_BATCH_POLL_MS
 }
 
 export interface GcsLocation {

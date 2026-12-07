@@ -33,7 +33,7 @@ import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetLis
 import { forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
 import { getSendTarget, saveSendTargetIfHidden } from "./sendTarget";
 import { pluginV2 } from "../plugins/plugins.svelte";
-import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
+import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, markBatchWait, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
 import { writeContinuedMessage } from "./continueMessage";
 
@@ -1677,6 +1677,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         DBState.db.characters[selectedChar].reloadKeys += 1
 
         let jobResult: ProviderJobResult
+        // Stop on a batch job only aborts the signal: the provider still has
+        // to confirm the cancellation (seconds to minutes). Keep the chat's
+        // guard until that confirmation instead of force-releasing it after
+        // STOP_GRACE_MS.
+        markBatchWait(genKey, true)
         try {
             jobResult = await req.job.wait({
                 signal: abortSignal,
@@ -1684,14 +1689,20 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         } catch (e) {
             jobResult = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
         } finally {
+            markBatchWait(genKey, false)
             DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = false
             DBState.db.characters[selectedChar].reloadKeys += 1
         }
 
         if(jobResult.type === 'canceled'){
+            // A stopped batch must not leave the resumable-send tombstone
+            // behind: a later discovery would auto-resend it and start a
+            // second billed batch.
+            if (realChatId) clearPendingSend(realChatId)
             return false
         }
         if(jobResult.type === 'fail'){
+            if (realChatId) clearPendingSend(realChatId)
             if(abortSignal.aborted){
                 return false
             }
