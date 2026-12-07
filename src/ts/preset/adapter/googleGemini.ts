@@ -40,7 +40,7 @@ interface GeminiContent {
 // the wire model id and the cache boundary (last native message.cachePoint
 // mapped to a `contents` index). Extra fields are invisible to previewBody,
 // which serializes url/body/headers only.
-interface GeminiPreparedRequest extends AdapterPreparedRequest {
+export interface GeminiPreparedRequest extends AdapterPreparedRequest {
     modelId: string
     cacheBoundary: number | null
 }
@@ -83,7 +83,7 @@ export async function sendGoogleChatRequest(
     options: AdapterChatOptions,
     credential?: AdapterCredential,
 ): Promise<AdapterChatResponse> {
-    const prepared = await prepareGeminiBody(preset, options, credential, false)
+    const prepared = await prepareGoogleChatRequest(preset, options, credential, false)
     const cacheTurn = beginCacheTurn(prepared, options, credential)
     const fetchImpl = options.fetchImpl ?? globalThis.fetch
     const send = (body: Record<string, unknown>): Promise<Response> => fetchImpl(prepared.url, {
@@ -132,7 +132,7 @@ export async function* streamGoogleChatRequest(
     options: AdapterChatOptions,
     credential?: AdapterCredential,
 ): AsyncGenerator<AdapterChatStreamDelta, void, void> {
-    const prepared = await prepareGeminiBody(preset, options, credential, true)
+    const prepared = await prepareGoogleChatRequest(preset, options, credential, true)
     const cacheTurn = beginCacheTurn(prepared, options, credential)
     const fetchImpl = options.fetchImpl ?? globalThis.fetch
     const send = (body: Record<string, unknown>): Promise<Response> => fetchImpl(prepared.url, {
@@ -198,14 +198,16 @@ export function previewGoogleChatRequest(
     options: AdapterChatOptions,
     credential?: AdapterCredential,
 ): Promise<AdapterPreparedRequest> {
-    return prepareGeminiBody(preset, options, credential, false)
+    return prepareGoogleChatRequest(preset, options, credential, false)
 }
 
-async function prepareGeminiBody(
+// Also used by the Vertex batch path, which submits this body as a JSONL
+// request instead of calling the endpoint; it never runs the cache turn.
+export async function prepareGoogleChatRequest(
     preset: ModelPreset,
     options: AdapterChatOptions,
-    credential: AdapterCredential | undefined,
-    stream: boolean,
+    credential?: AdapterCredential,
+    stream = false,
 ): Promise<GeminiPreparedRequest> {
     const prepared = await prepareAdapterRequest({
         preset,
@@ -296,7 +298,7 @@ function collectSystemAndChat(messages: AdapterChatMessage[]): {
 // messages never reach this function (collectSystemAndChat hoists them into
 // systemInstruction), so a chat-side cachePoint here always wins; a cachePoint
 // carried ONLY by system messages yields null here and is folded into a
-// boundary-0 (systemInstruction-only) cache by prepareGeminiBody.
+// boundary-0 (systemInstruction-only) cache by prepareGoogleChatRequest.
 function toGeminiContents(chat: AdapterChatMessage[]): {
     contents: GeminiContent[]
     cacheBoundary: number | null

@@ -40,6 +40,7 @@ export {
 export { parseSseEventBlock, parseSseStream } from './sse'
 export { sendChatRequest, streamChatRequest, previewChatRequest } from './openaiCompatible'
 export { sendAnthropicChatRequest, streamAnthropicChatRequest, previewAnthropicChatRequest, prepareAnthropicChatRequest, parseAnthropicMessage } from './anthropicMessages'
-export { sendGoogleChatRequest, streamGoogleChatRequest, previewGoogleChatRequest } from './googleGemini'
+export { sendGoogleChatRequest, streamGoogleChatRequest, previewGoogleChatRequest, prepareGoogleChatRequest, parseGeminiResponse } from './googleGemini'
+export type { GeminiPreparedRequest } from './googleGemini'
 export { runToolLoop, ToolLoopAbortError } from './toolLoop'
 export type { ToolLoopDeps, ToolStepResult } from './toolLoop'
