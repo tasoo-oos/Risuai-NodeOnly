@@ -25,6 +25,20 @@ src/ts/preset/registry/anthropicBatchTier.test.ts
 src/ts/preset/registry/snapshot.ts
 src/ts/plugins/apiV3/v3.svelte.ts
 
+# Vertex Gemini batch jobs for Model Preset (and batch plumbing shared with Anthropic)
+src/ts/process/request/batchRequestLog.ts
+src/ts/process/request/batchStatusJob.ts
+src/ts/process/request/presetBatchToolLoop.ts
+src/ts/process/request/presetBatchToolLoop.test.ts
+src/ts/process/request/vertexGeminiBatchJob.ts
+src/ts/process/request/vertexGeminiBatchJob.test.ts
+src/ts/process/request/vertexBatchPresetRequest.test.ts
+src/ts/preset/registry/vertexBatchTier.ts
+src/ts/preset/registry/vertexBatchTier.test.ts
+src/ts/preset/adapter/googleGemini.ts
+src/ts/preset/adapter/vertexEndpoint.ts
+src/ts/preset/adapter/vertexEndpoint.test.ts
+
 # YAML prompt / chat interchange
 src/ts/yaml.ts
 src/ts/yaml.test.ts
