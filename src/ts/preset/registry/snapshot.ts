@@ -9,6 +9,7 @@ import type {
     ResolvedModelProfileSnapshot,
 } from '../types'
 import { withAnthropicBatchServiceTier } from './anthropicBatchTier'
+import { withVertexBatchSchema, withVertexBatchUiSchema } from './vertexBatchTier'
 
 export class RegistryProfileNotFoundError extends Error {
     readonly profileId: string
@@ -36,6 +37,20 @@ export class RegistryBaseProviderNotFoundError extends Error {
 
 export function resolveSnapshot(registry: RegistryCache, profileId: string): ResolvedModelProfileSnapshot {
     const { baseProvider, profile } = findProfile(registry, profileId)
+    // Batch tiers are injected on top of the merged schema so a bundled or
+    // remote registry that ships the option itself is never duplicated.
+    const schema = withVertexBatchSchema(
+        withAnthropicBatchServiceTier(
+            backfillSchemaDefaults(
+                mergeSchemas(baseProvider.requestSchema, profile.schema),
+                profile,
+            ),
+            baseProvider.adapterKind,
+            profile.providerBaseId,
+        ),
+        baseProvider.adapterKind,
+        profile.providerBaseId,
+    )
 
     return {
         profileId: profile.id,
@@ -46,15 +61,13 @@ export function resolveSnapshot(registry: RegistryCache, profileId: string): Res
         auth: profile.auth,
         endpoint: profile.endpoint,
         modelId: profile.modelId,
-        schema: withAnthropicBatchServiceTier(
-            backfillSchemaDefaults(
-                mergeSchemas(baseProvider.requestSchema, profile.schema),
-                profile,
-            ),
+        schema,
+        uiSchema: withVertexBatchUiSchema(
+            mergeUiSchemas(baseProvider.uiSchema, profile.uiSchema),
+            schema,
             baseProvider.adapterKind,
             profile.providerBaseId,
         ),
-        uiSchema: mergeUiSchemas(baseProvider.uiSchema, profile.uiSchema),
         defaults: { ...(baseProvider.defaultBody ?? {}), ...profile.defaults },
         bodyTemplate: profile.bodyTemplate,
         headerTemplate: { ...(baseProvider.defaultHeaders ?? {}), ...(profile.headerTemplate ?? {}) },

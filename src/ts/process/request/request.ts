@@ -25,16 +25,16 @@ import {
     sendChatRequest, streamChatRequest, previewChatRequest,
     sendAnthropicChatRequest, streamAnthropicChatRequest, previewAnthropicChatRequest,
     prepareAnthropicChatRequest,
-    sendGoogleChatRequest, streamGoogleChatRequest, previewGoogleChatRequest,
+    sendGoogleChatRequest, streamGoogleChatRequest, previewGoogleChatRequest, prepareGoogleChatRequest,
     runToolLoop,
-    ToolLoopAbortError,
     type AdapterCacheContext,
+    type GeminiPreparedRequest,
     type AdapterChatMessage, type AdapterChatOptions, type AdapterChatResponse,
     type AdapterChatStreamDelta, type AdapterCredential,
     type AdapterToolCall, type AdapterToolDef, type AdapterUsage,
 } from "src/ts/preset/adapter";
 import { formatReasoningParts } from "src/ts/preset/adapter/reasoning";
-import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type AnthropicCacheTtl, type ModelPreset } from "src/ts/preset/types";
+import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "src/ts/preset/types";
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
 import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
@@ -47,12 +47,22 @@ import {
     startStatus, appendText, endStatus, setStatusTokenCounter, addBadge,
     type RequestKind,
 } from "src/ts/status/requestStatus";
-import type { ProviderJobResult, ProviderJobStatus, ProviderRequestJob } from './providerJob';
+import type { ProviderBatchJob, ProviderRequestJob } from './providerJob';
 import { decorateJob, resolveRequestJob } from './providerJob';
-import { createAnthropicBatchRequestLogger, DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS, previewAnthropicBatchRequest, submitAnthropicBatchJob, type AnthropicBatchJob, type AnthropicBatchRequestLog } from './anthropicBatchJob';
-import { ANTHROPIC_BATCH_STATUS_ABANDON_GRACE_MS, wrapAnthropicBatchStatusJob } from './anthropicBatchStatusJob';
+import { DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS, previewAnthropicBatchRequest, submitAnthropicBatchJob } from './anthropicBatchJob';
+import { createBatchRequestLogger, type BatchRequestLog } from './batchRequestLog';
+import {
+    DEFAULT_VERTEX_BATCH_TIMEOUT_MS, createVertexBatchAuthHeaders, previewVertexGeminiBatchRequest,
+    resolveVertexGeminiBatchTarget, submitVertexGeminiBatchJob,
+    type VertexBatchAuthHeaders, type VertexGeminiBatchTarget,
+} from './vertexGeminiBatchJob';
+import { BATCH_STATUS_ABANDON_GRACE_MS, wrapBatchStatusJob } from './batchStatusJob';
+import { createPresetBatchToolLoopJob } from './presetBatchToolLoop';
 import { requestStatusText } from './requestStatusText';
 import { ANTHROPIC_BATCH_SERVICE_TIER, isAnthropicBatchProvider } from 'src/ts/preset/registry/anthropicBatchTier';
+import {
+    isVertexBatchHeaderValue, presetMaySelectVertexBatch, readVertexBatchOutputUri,
+} from 'src/ts/preset/registry/vertexBatchTier';
 
 export type ToolCall = {
     name: string;
@@ -755,26 +765,33 @@ function shouldUsePreparedAnthropicPresetBatch(
         && prepared.body[ANTHROPIC_SERVICE_TIER_PATH] === ANTHROPIC_BATCH_SERVICE_TIER
 }
 
-async function createAnthropicPresetBatchJob(
-    preset: ModelPreset,
-    options: AdapterChatOptions,
-    credential: AdapterCredential | undefined,
-    fetchImpl: typeof fetch,
-    arg: RequestDataArgumentExtended,
-    prepared: Awaited<ReturnType<typeof prepareAnthropicChatRequest>>,
-    wireModel: string,
-    chatId?: string,
-    status?: { report: boolean, genId: string, kind: RequestKind },
-    onRequestLog?: (entry: AnthropicBatchRequestLog) => void,
-): Promise<requestDataResponse> {
+export interface PresetBatchJobResponseOptions {
+    preset: ModelPreset
+    wireModel: string
+    chatId?: string
+    status?: { report: boolean, genId: string, kind: RequestKind }
+    abortSignal?: AbortSignal | null
+    /** How long the status toast keeps waiting before it gives up on the job. */
+    abandonAfterMs: number
+    submit: () => Promise<{ ok: true, job: ProviderBatchJob } | { ok: false, error: string }>
+    /** Wraps the job in the provider's tool loop when the request has tools. */
+    wrapToolLoop?: (firstJob: ProviderBatchJob) => ProviderRequestJob
+}
+
+// Shared by every provider's batch path (Anthropic Message Batches, Vertex
+// batch prediction): owns the status badge lifecycle around the submit call
+// and the abort-before/after-submit handling. Providers supply only their
+// submit() and, when tools are enabled, a tool-loop factory.
+export async function createPresetBatchJobResponse(options: PresetBatchJobResponseOptions): Promise<requestDataResponse> {
+    const { preset, wireModel, status, abortSignal } = options
     if (status?.report) {
         safeStatus(() => {
             startStatus(status.genId, {
                 kind: status.kind,
                 label: preset.name,
-                chatId,
+                chatId: options.chatId,
                 phase: 'waiting',
-                abandonAfterMs: DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS + ANTHROPIC_BATCH_STATUS_ABANDON_GRACE_MS,
+                abandonAfterMs: options.abandonAfterMs,
                 now: Date.now(),
             })
             addBadge(status.genId, {
@@ -784,7 +801,7 @@ async function createAnthropicPresetBatchJob(
             })
         })
     }
-    if (options.abortSignal?.aborted) {
+    if (abortSignal?.aborted) {
         if (status?.report) {
             safeStatus(() => {
                 addBadge(status.genId, {
@@ -797,18 +814,10 @@ async function createAnthropicPresetBatchJob(
         }
         return { type: 'fail', result: 'Aborted', model: wireModel, modelLabel: preset.name }
     }
-    const submission = await submitAnthropicBatchJob({
-        prepared,
-        fetchImpl,
-        // Do not abort the create-batch transport with the UI signal: Anthropic may
-        // accept the batch but the aborted response would lose the provider batch id,
-        // leaving us unable to submit /cancel. Let creation return an id, then cancel.
-        customId: uuidv4(),
-        onRequestLog,
-    })
+    const submission = await options.submit()
     if (submission.ok === false) {
         if (status?.report) {
-            const outcome = options.abortSignal?.aborted ? 'aborted' : 'failed'
+            const outcome = abortSignal?.aborted ? 'aborted' : 'failed'
             safeStatus(() => {
                 addBadge(status.genId, {
                     key: 'batch',
@@ -825,32 +834,29 @@ async function createAnthropicPresetBatchJob(
         }
         return { type: 'fail', result: submission.error, model: wireModel, modelLabel: preset.name }
     }
-    if (options.abortSignal?.aborted) {
-        await submission.job.cancel()
+    if (abortSignal?.aborted) {
+        try {
+            await submission.job.cancel()
+        } catch (e) {
+            // wait() still retries cancellation; a failed cancel must not drop
+            // the accepted job (and its result log row) on the floor.
+            console.error('[ModelPreset] batch cancel failed', e)
+        }
     }
     if (status?.report) {
+        const abortedAfterSubmit = abortSignal?.aborted === true
         safeStatus(() => {
             addBadge(status.genId, {
                 key: 'batch',
-                text: requestStatusText('batchSubmitted'),
-                tone: 'info',
+                text: abortedAfterSubmit
+                    ? requestStatusText('batchCancelRequested')
+                    : requestStatusText('batchSubmitted'),
+                tone: abortedAfterSubmit ? 'warn' : 'info',
             })
         })
     }
-    const toolLoopJob = options.tools && options.tools.length > 0
-        ? createAnthropicPresetBatchToolLoopJob({
-            firstJob: submission.job,
-            preset,
-            credential,
-            fetchImpl,
-            arg,
-            initialMessages: options.messages,
-            tools: options.tools,
-            anthropicCacheTtl: options.anthropicCacheTtl,
-            onRequestLog,
-        })
-        : submission.job
-    const job = status?.report ? wrapAnthropicBatchStatusJob(toolLoopJob, status.genId) : toolLoopJob
+    const toolLoopJob = options.wrapToolLoop ? options.wrapToolLoop(submission.job) : submission.job
+    const job = status?.report ? wrapBatchStatusJob(toolLoopJob, status.genId) : toolLoopJob
     return {
         type: 'job',
         job,
@@ -859,109 +865,149 @@ async function createAnthropicPresetBatchJob(
     }
 }
 
-function createAnthropicPresetBatchToolLoopJob(options: {
-    firstJob: AnthropicBatchJob
-    preset: ModelPreset
-    credential: AdapterCredential | undefined
-    fetchImpl: typeof fetch
-    arg: RequestDataArgumentExtended
-    initialMessages: AdapterChatMessage[]
-    tools: AdapterToolDef[]
-    anthropicCacheTtl?: AnthropicCacheTtl
-    onRequestLog?: (entry: AnthropicBatchRequestLog) => void
-}): ProviderRequestJob {
-    let currentJob: AnthropicBatchJob = options.firstJob
-
-    return decorateJob(options.firstJob, {
-        getStatus: () => currentJob.getStatus(),
-        cancel: () => currentJob.cancel(),
-        wait: async (waitOptions = {}): Promise<ProviderJobResult> => {
-            let first = true
-            let lastFailure: ProviderJobResult | undefined
-            try {
-                const result = await runToolLoop(options.initialMessages, {
-                    maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
-                    formatReasoning: formatPresetReasoning,
-                    abortSignal: waitOptions.signal ?? undefined,
-                    send: async (convo) => {
-                        if (!first) {
-                            if (waitOptions.signal?.aborted) {
-                                throw new ToolLoopAbortError('Anthropic batch canceled')
-                            }
-                            const prepared = await prepareAnthropicChatRequest(
-                                options.preset,
-                                {
-                                    messages: convo, tools: options.tools, abortSignal: waitOptions.signal ?? undefined, fetchImpl: options.fetchImpl,
-                                    anthropicCacheTtl: options.anthropicCacheTtl,
-                                },
-                                options.credential,
-                                false,
-                            )
-                            if (waitOptions.signal?.aborted) {
-                                throw new ToolLoopAbortError('Anthropic batch canceled')
-                            }
-                            const submitted = await submitAnthropicBatchJob({
-                                prepared,
-                                fetchImpl: options.fetchImpl,
-                                // Preserve the follow-up batch id even if the user
-                                // cancels while creation is in flight; then send
-                                // Anthropic's explicit cancel request below.
-                                customId: uuidv4(),
-                                onRequestLog: options.onRequestLog,
-                            })
-                            if (submitted.ok === false) {
-                                lastFailure = { type: 'fail', result: submitted.error }
-                                if (waitOptions.signal?.aborted) throw new ToolLoopAbortError(submitted.error)
-                                throw new Error(submitted.error)
-                            }
-                            currentJob = submitted.job
-                            if (waitOptions.signal?.aborted) {
-                                await currentJob.cancel()
-                                waitOptions.onStatus?.(currentJob.getStatus())
-                                throw new ToolLoopAbortError('Anthropic batch canceled')
-                            }
-                            waitOptions.onStatus?.(currentJob.getStatus())
-                        }
-                        first = false
-                        const response = await currentJob.waitForResponse({
-                            signal: waitOptions.signal,
-                            onStatus: (status: ProviderJobStatus) => waitOptions.onStatus?.(status),
-                        })
-                        if (response.type !== 'success') {
-                            lastFailure = response
-                            if (response.type === 'canceled') {
-                                throw new ToolLoopAbortError(response.result ?? 'Anthropic batch canceled')
-                            }
-                            throw new Error(response.result ?? 'Anthropic batch did not complete successfully')
-                        }
-                        return response.response
+async function createAnthropicPresetBatchJob(
+    preset: ModelPreset,
+    options: AdapterChatOptions,
+    credential: AdapterCredential | undefined,
+    fetchImpl: typeof fetch,
+    arg: RequestDataArgumentExtended,
+    prepared: Awaited<ReturnType<typeof prepareAnthropicChatRequest>>,
+    wireModel: string,
+    chatId?: string,
+    status?: { report: boolean, genId: string, kind: RequestKind },
+    onRequestLog?: (entry: BatchRequestLog) => void,
+): Promise<requestDataResponse> {
+    const hasTools = !!options.tools && options.tools.length > 0
+    return createPresetBatchJobResponse({
+        preset,
+        wireModel,
+        chatId,
+        status,
+        abortSignal: options.abortSignal,
+        abandonAfterMs: DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS + BATCH_STATUS_ABANDON_GRACE_MS,
+        submit: () => submitAnthropicBatchJob({
+            prepared,
+            fetchImpl,
+            // Do not abort the create-batch transport with the UI signal: Anthropic may
+            // accept the batch but the aborted response would lose the provider batch id,
+            // leaving us unable to submit /cancel. Let creation return an id, then cancel.
+            customId: uuidv4(),
+            onRequestLog,
+        }),
+        wrapToolLoop: hasTools
+            ? (firstJob) => createPresetBatchToolLoopJob({
+                firstJob,
+                providerLabel: 'Anthropic',
+                initialMessages: options.messages,
+                maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
+                formatReasoning: formatPresetReasoning,
+                prepareNext: (convo, signal) => prepareAnthropicChatRequest(
+                    preset,
+                    {
+                        messages: convo, tools: options.tools, abortSignal: signal, fetchImpl,
+                        anthropicCacheTtl: options.anthropicCacheTtl,
                     },
-                    executeTool: async (call) => {
-                        const executed = await executeModelPresetTool(options.arg, call)
-                        let encoded: string | undefined
-                        if (options.arg.rememberToolUsage && executed.response.length > 0) {
-                            try {
-                                encoded = await encodeToolCall({
-                                    call: { id: call.id, name: call.name, arg: call.arguments },
-                                    response: executed.response,
-                                })
-                            } catch (e) {
-                                console.error('[ModelPreset] tool-call persistence failed', e)
-                            }
-                        }
-                        return { text: executed.text, encoded }
-                    },
-                })
-                return { type: 'success', result }
-            } catch (err) {
-                if (lastFailure) return lastFailure
-                return { type: 'fail', result: err instanceof Error ? err.message : String(err) }
-            }
-        },
+                    credential,
+                    false,
+                ),
+                submitNext: (nextPrepared) => submitAnthropicBatchJob({
+                    prepared: nextPrepared,
+                    fetchImpl,
+                    // Preserve the follow-up batch id even if the user cancels
+                    // while creation is in flight; the loop then cancels it.
+                    customId: uuidv4(),
+                    onRequestLog,
+                }),
+                executeTool: presetBatchExecuteTool(arg),
+            })
+            : undefined,
     })
 }
 
-async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelPreset, abortSignal:AbortSignal=null, mode:ModelModeExtended='model'):Promise<requestDataResponse> {
+// Tool execution for both providers' batch tool loops: run the MCP tool and,
+// when the preset asked for it, persist the call/response for the next turn.
+// Persistence is best-effort — the tool already ran, so a failed encode must
+// not throw away its result.
+function presetBatchExecuteTool(arg: RequestDataArgumentExtended) {
+    return async (call: AdapterToolCall) => {
+        const executed = await executeModelPresetTool(arg, call)
+        let encoded: string | undefined
+        if (arg.rememberToolUsage && executed.response.length > 0) {
+            try {
+                encoded = await encodeToolCall({
+                    call: { id: call.id, name: call.name, arg: call.arguments },
+                    response: executed.response,
+                })
+            } catch (e) {
+                console.error('[ModelPreset] tool-call persistence failed', e)
+            }
+        }
+        return { text: executed.text, encoded }
+    }
+}
+
+async function createVertexPresetBatchJob(
+    preset: ModelPreset,
+    options: AdapterChatOptions,
+    credential: AdapterCredential | undefined,
+    fetchImpl: typeof fetch,
+    arg: RequestDataArgumentExtended,
+    prepared: GeminiPreparedRequest,
+    target: VertexGeminiBatchTarget,
+    wireModel: string,
+    authHeaders: VertexBatchAuthHeaders,
+    chatId?: string,
+    status?: { report: boolean, genId: string, kind: RequestKind },
+    onRequestLog?: (entry: BatchRequestLog) => void,
+): Promise<requestDataResponse> {
+    const hasTools = !!options.tools && options.tools.length > 0
+    return createPresetBatchJobResponse({
+        preset,
+        wireModel,
+        chatId,
+        status,
+        abortSignal: options.abortSignal,
+        abandonAfterMs: DEFAULT_VERTEX_BATCH_TIMEOUT_MS + BATCH_STATUS_ABANDON_GRACE_MS,
+        submit: () => submitVertexGeminiBatchJob({
+            body: prepared.body,
+            target,
+            authHeaders,
+            fetchImpl,
+            // Like Anthropic: do not abort creation with the UI signal, or a
+            // canceled submit could accept a job whose id we never learned.
+            customId: uuidv4(),
+            onRequestLog,
+        }),
+        wrapToolLoop: hasTools
+            ? (firstJob) => createPresetBatchToolLoopJob<GeminiPreparedRequest>({
+                firstJob,
+                providerLabel: 'Vertex',
+                initialMessages: options.messages,
+                maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
+                formatReasoning: formatPresetReasoning,
+                prepareNext: (convo, signal) => prepareGoogleChatRequest(
+                    preset,
+                    { messages: convo, tools: options.tools, abortSignal: signal, fetchImpl },
+                    credential,
+                    false,
+                ),
+                submitNext: (nextPrepared) => submitVertexGeminiBatchJob({
+                    body: nextPrepared.body,
+                    target,
+                    authHeaders,
+                    fetchImpl,
+                    customId: uuidv4(),
+                    onRequestLog,
+                }),
+                executeTool: presetBatchExecuteTool(arg),
+            })
+            : undefined,
+    })
+}
+
+// Exported as the preset pipeline's entry point: requestChatDataMain reaches it
+// through the chat binding, and the preset request tests exercise it directly.
+export async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelPreset, abortSignal:AbortSignal=null, mode:ModelModeExtended='model'):Promise<requestDataResponse> {
     const credential = buildModelPresetCredential(preset)
     const kind = preset.profileSnapshot.adapterKind
     // Actual wire model id, for logs and generationInfo. The preset NAME was
@@ -1025,6 +1071,9 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
         ? arg.tools.map(toAdapterToolDef)
         : undefined
     const canUseAnthropicBatch = isAnthropicPresetBatchCandidate(preset)
+    // The prepared header stays authoritative; this cheap check keeps ordinary
+    // Standard/Flex/Priority Vertex requests from being prepared twice.
+    const maySelectVertexBatch = presetMaySelectVertexBatch(preset)
 
     // Server-side job routing (Stage 3, model-preset-server-side-requests.md):
     // toggle ON + no tools (the tool loop stays browser-bound) + not a preview.
@@ -1178,6 +1227,27 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // classic adapters' previewBody handling.
     if (arg.previewBody) {
         try {
+            if (maySelectVertexBatch) {
+                // A Vertex batch preview has a different wire shape (job create
+                // body + JSONL input line); resolve it first and fall through to
+                // the ordinary Gemini preview when the tier is not Batch.
+                const vertexPrepared = await prepareGoogleChatRequest(preset, {
+                    messages, tools, fetchImpl,
+                }, credential, false)
+                if (isVertexBatchHeaderValue(vertexPrepared.headers)) {
+                    const target = resolveVertexGeminiBatchTarget(
+                        vertexPrepared.url,
+                        vertexPrepared.modelId,
+                        readVertexBatchOutputUri(preset),
+                    )
+                    return {
+                        type: 'success',
+                        result: JSON.stringify(previewVertexGeminiBatchRequest(vertexPrepared, target)),
+                        model: wireModel,
+                        modelLabel: preset.name,
+                    }
+                }
+            }
             // Mirror the real request's options so the preview shows the body that
             // would actually be sent (cache breakpoints included).
             const prepared = await previewModelPreset(kind, preset, {
@@ -1237,7 +1307,49 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
                     wireModel,
                     arg.realChatId,
                     { report: reportStatus, genId, kind: statusKind },
-                    createAnthropicBatchRequestLogger({
+                    createBatchRequestLogger({
+                        source: logSource,
+                        genId,
+                        model: wireModel,
+                        provider: preset.profileSnapshot.providerBaseId,
+                        route: () => batchRoute,
+                    }),
+                )
+            }
+        }
+
+        if (maySelectVertexBatch) {
+            // Same proxied transport as the Anthropic branch: never the
+            // server-side job fetch (a batch job owns its own lifecycle) and
+            // never the log scope (status polls are not answers).
+            let batchRoute: RequestLogRoute | undefined
+            const batchFetchImpl = makeProxiedFetch(arg.chatId, (route) => { batchRoute = route })
+            const batchOptions: AdapterChatOptions = {
+                messages, tools, abortSignal: abortSignal ?? undefined, fetchImpl: batchFetchImpl,
+                // The Gemini context cache is never used on the batch path.
+            }
+            const prepared = await prepareGoogleChatRequest(preset, batchOptions, credential, false)
+            if (isVertexBatchHeaderValue(prepared.headers)) {
+                // Resolve the target before the status wrapper starts: a bad or
+                // missing output URI is a preparation error like any other.
+                const target = resolveVertexGeminiBatchTarget(
+                    prepared.url,
+                    prepared.modelId,
+                    readVertexBatchOutputUri(preset),
+                )
+                return await createVertexPresetBatchJob(
+                    preset,
+                    batchOptions,
+                    credential,
+                    batchFetchImpl,
+                    arg,
+                    prepared,
+                    target,
+                    wireModel,
+                    createVertexBatchAuthHeaders(preset, credential),
+                    arg.realChatId,
+                    { report: reportStatus, genId, kind: statusKind },
+                    createBatchRequestLogger({
                         source: logSource,
                         genId,
                         model: wireModel,
