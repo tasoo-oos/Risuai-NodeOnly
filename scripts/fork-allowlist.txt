@@ -103,6 +103,8 @@ server/node/batch-jobs.cjs
 server/node/model-batch-jobs.test.ts
 src/ts/process/request/serverBatchJob.ts
 src/ts/process/request/serverBatchJob.test.ts
+src/ts/preset/dbDefaults.ts
+src/ts/preset/dbDefaults.test.ts
 src/ts/globalApi.svelte.ts
 src/ts/parser/escape.ts
 src/ts/parser/parser.svelte.ts
