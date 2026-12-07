@@ -298,3 +298,181 @@ describe('applyModelPresetDefaults', () => {
         expect(snap.uiSchema.fields).toEqual([{ key: 'apiKey' }])
     })
 })
+
+describe('applyModelPresetDefaults batch tier upgrade', () => {
+    function vertexPreset(overrides: Record<string, unknown> = {}): any {
+        const shared = {
+            key: 'sharedRequestType',
+            type: 'string',
+            label: 'Shared Request Type',
+            mapsTo: { target: 'header', path: 'X-Vertex-AI-LLM-Shared-Request-Type' },
+            enum: [
+                { value: '', label: 'Standard' },
+                { value: 'flex', label: 'Flex' },
+                { value: 'priority', label: 'Priority' },
+            ],
+        }
+        return {
+            id: 'vertex-preset',
+            profileSnapshot: {
+                profileId: 'vertex-gemini-native:gemini-4-carbon',
+                profileVersion: 1,
+                providerBaseId: 'vertex-gemini-native',
+                providerBaseVersion: 1,
+                adapterKind: 'google-gemini',
+                auth: { kind: 'google-service-account', fields: ['serviceAccountJson'] },
+                endpoint: { kind: 'vertex-gemini' },
+                modelId: 'gemini-4-carbon',
+                schema: [
+                    {
+                        key: 'serviceAccountJson', type: 'string', label: 'Service Account JSON',
+                        secret: true, mapsTo: { target: 'auth', path: 'apiKey' },
+                    },
+                    shared,
+                    { key: 'modelId', type: 'string', label: 'Model' },
+                ],
+                uiSchema: {
+                    groups: [],
+                    fields: [
+                        { key: 'sharedRequestType', widget: 'select', visibility: 'advanced', order: 1, group: 'quota' },
+                        { key: 'modelId', widget: 'text', visibility: 'basic', order: 2 },
+                    ],
+                },
+                defaults: {},
+                headerTemplate: {},
+                capabilities: ['streaming'],
+            },
+            userValues: { sharedRequestType: 'flex', modelId: 'gemini-4-carbon' },
+            customHeaders: { 'x-extra': 'keep' },
+            sourceProfile: { profileId: 'vertex-gemini-native:gemini-4-carbon', profileVersion: 1 },
+            createdAt: 0,
+            updatedAt: 42,
+            ...overrides,
+        }
+    }
+
+    function anthropicPreset(): any {
+        return {
+            id: 'anthropic-preset',
+            profileSnapshot: {
+                profileId: 'anthropic:claude-opus-5-5',
+                profileVersion: 1,
+                providerBaseId: 'anthropic',
+                providerBaseVersion: 1,
+                adapterKind: 'anthropic-messages',
+                auth: { kind: 'x-api-key', fields: ['apiKey'] },
+                endpoint: { kind: 'static', url: 'https://api.anthropic.com/v1/messages' },
+                modelId: 'claude-opus-5-5',
+                schema: [
+                    {
+                        key: 'service_tier', type: 'string', label: 'Service Tier',
+                        mapsTo: { target: 'body', path: 'service_tier' },
+                        enum: [{ value: 'auto', label: 'Auto' }, { value: 'standard_only', label: 'Standard only' }],
+                    },
+                ],
+                uiSchema: { groups: [], fields: [{ key: 'service_tier', widget: 'select', visibility: 'advanced' }] },
+                defaults: {},
+                headerTemplate: {},
+                capabilities: ['streaming'],
+            },
+            userValues: { service_tier: 'standard_only' },
+            createdAt: 0,
+            updatedAt: 7,
+        }
+    }
+
+    test('upgrades a legacy Vertex preset with Batch and Batch Output URI without touching values', () => {
+        const preset = vertexPreset()
+        const db: any = { modelPresets: [preset] }
+
+        applyModelPresetDefaults(db)
+
+        const upgraded = db.modelPresets[0]
+        const snapshot = upgraded.profileSnapshot
+        const shared = snapshot.schema.find((f: any) => f.key === 'sharedRequestType')
+        expect(shared.enum.map((o: any) => o.value)).toContain('batch')
+        const batchField = snapshot.schema.find((f: any) => f.key === 'batchOutputUri')
+        expect(batchField).toMatchObject({ mapsTo: { target: 'custom', path: 'batchOutputUri' } })
+        expect(snapshot.uiSchema.fields.map((f: any) => f.key)).toEqual([
+            'sharedRequestType', 'batchOutputUri', 'modelId',
+        ])
+        const batchUi = snapshot.uiSchema.fields[1]
+        expect(batchUi).toMatchObject({ visibility: 'advanced', group: 'quota', order: 2 })
+        expect(upgraded.userValues).toEqual({ sharedRequestType: 'flex', modelId: 'gemini-4-carbon' })
+        expect(upgraded.customHeaders).toEqual({ 'x-extra': 'keep' })
+        expect(upgraded.updatedAt).toBe(42)
+        expect(upgraded.sourceProfile).toBe(preset.sourceProfile)
+    })
+
+    test('upgrades a legacy Anthropic preset service_tier enum', () => {
+        const db: any = { modelPresets: [anthropicPreset()] }
+
+        applyModelPresetDefaults(db)
+
+        const tier = db.modelPresets[0].profileSnapshot.schema.find((f: any) => f.key === 'service_tier')
+        expect(tier.enum.map((o: any) => o.value)).toEqual(['auto', 'standard_only', 'batch'])
+        expect(db.modelPresets[0].userValues).toEqual({ service_tier: 'standard_only' })
+        expect(db.modelPresets[0].updatedAt).toBe(7)
+    })
+
+    test('is idempotent and keeps object identity on later loads', () => {
+        const db: any = { modelPresets: [vertexPreset(), anthropicPreset()] }
+        applyModelPresetDefaults(db)
+        const firstVertex = db.modelPresets[0]
+        const firstAnthropic = db.modelPresets[1]
+        const schemaKeys = firstVertex.profileSnapshot.schema.map((f: any) => f.key)
+        const uiKeys = firstVertex.profileSnapshot.uiSchema.fields.map((f: any) => f.key)
+
+        applyModelPresetDefaults(db)
+
+        expect(db.modelPresets[0]).toBe(firstVertex)
+        expect(db.modelPresets[1]).toBe(firstAnthropic)
+        expect(firstVertex.profileSnapshot.schema.map((f: any) => f.key)).toEqual(schemaKeys)
+        expect(firstVertex.profileSnapshot.uiSchema.fields.map((f: any) => f.key)).toEqual(uiKeys)
+        const shared = firstVertex.profileSnapshot.schema.find((f: any) => f.key === 'sharedRequestType')
+        expect(shared.enum.filter((o: any) => o.value === 'batch')).toHaveLength(1)
+        expect(firstVertex.profileSnapshot.schema.filter((f: any) => f.key === 'batchOutputUri')).toHaveLength(1)
+    })
+
+    test('does not touch other providers or a preset whose snapshot lacks a usable mapping', () => {
+        const other = vertexPreset({ id: 'other' })
+        other.profileSnapshot.providerBaseId = 'vertex-openai'
+        other.profileSnapshot.adapterKind = 'openai-compatible'
+        const custom = vertexPreset({ id: 'custom' })
+        custom.profileSnapshot.providerBaseId = 'custom::vertex-gemini-native'
+        const noHeader = vertexPreset({ id: 'no-header' })
+        noHeader.profileSnapshot.schema = [
+            {
+                key: 'serviceAccountJson', type: 'string', label: 'Service Account JSON',
+                secret: true, mapsTo: { target: 'auth', path: 'apiKey' },
+            },
+            { key: 'sharedRequestType', type: 'string', label: 'x', enum: [{ value: 'flex', label: 'Flex' }] },
+        ]
+        const db: any = { modelPresets: [other, custom, noHeader] }
+
+        applyModelPresetDefaults(db)
+
+        expect(db.modelPresets[0]).toBe(other)
+        expect(db.modelPresets[1]).toBe(custom)
+        expect(db.modelPresets[2]).toBe(noHeader)
+        expect(db.modelPresets[2].profileSnapshot.schema.some((f: any) => f.key === 'batchOutputUri')).toBe(false)
+    })
+
+    test('upgrades a frozen legacy snapshot without mutating it', () => {
+        const preset = vertexPreset()
+        Object.freeze(preset.profileSnapshot.schema)
+        Object.freeze(preset.profileSnapshot.uiSchema.fields)
+        Object.freeze(preset.profileSnapshot.uiSchema)
+        Object.freeze(preset.profileSnapshot)
+        Object.freeze(preset)
+        const db: any = { modelPresets: [preset] }
+
+        expect(() => applyModelPresetDefaults(db)).not.toThrow()
+
+        const upgraded = db.modelPresets[0]
+        expect(upgraded).not.toBe(preset)
+        expect(upgraded.profileSnapshot.schema.some((f: any) => f.key === 'batchOutputUri')).toBe(true)
+        expect(preset.profileSnapshot.schema.some((f: any) => f.key === 'batchOutputUri')).toBe(false)
+    })
+})
+
