@@ -1,7 +1,7 @@
 import { parseAnthropicMessage, type AdapterChatResponse, type AdapterPreparedRequest, type AdapterUsage } from 'src/ts/preset/adapter'
-import type { ProviderJobResult, ProviderJobStatus, ProviderRequestJob } from './providerJob'
+import type { ProviderBatchJob, ProviderBatchMessageResult, ProviderJobResult, ProviderJobStatus } from './providerJob'
 import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
-import { recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource } from 'src/ts/requestLog'
+import { createBatchRequestLogger, emitBatchRequestLog, safeJson, safeResponseText, type BatchRequestLog, type BatchRequestLoggerInit } from './batchRequestLog'
 
 export const DEFAULT_ANTHROPIC_BATCH_POLL_MS = 3_000
 export const DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS = 24 * 60 * 60 * 1000 + 10 * 60 * 1000
@@ -28,39 +28,14 @@ export type AnthropicBatchSubmitResult =
     | { ok: true; job: AnthropicBatchJob }
     | { ok: false; error: string }
 
-export type AnthropicBatchMessageResult =
-    | { type: 'success'; response: AdapterChatResponse }
-    | { type: 'fail'; result: string }
-    | { type: 'canceled'; result?: string }
+export type AnthropicBatchMessageResult = ProviderBatchMessageResult
 
-// Request-log rows for a batch. A batch is a create POST, a status poll every
-// few seconds for up to 24h, and a results GET; polls and cancel calls are not
-// logged, since they would bury the generation and the per-message viewer
-// shows only a generation's latest row. Two rows are written:
-//  - 'submit', as soon as the create-batch call returns: the submitted body and
-//    Anthropic's acknowledgement (which carries the msgbatch_ id). A batch is
-//    billed once accepted, so this row exists even if the tab closes or the
-//    caller never waits for the result.
-//  - 'result', when the batch reaches a final outcome: the batch's URL (with
-//    its id) and the results JSONL as the response body. It repeats the
-//    submitted body so the viewer's latest row shows the request and its
-//    answer together. Its duration spans the whole batch.
-export interface AnthropicBatchRequestLog {
-    phase: 'submit' | 'result'
-    startedAt: number
-    durationMs: number
-    url: string
-    method: 'POST' | 'GET'
-    requestHeaders: Record<string, string>
-    requestBody: string
-    status?: number
-    success: boolean
-    aborted: boolean
-    responseBody?: string
-    responseType?: string
-    errorMessage?: string
-    usage?: AdapterUsage
-}
+// Request-log rows: see batchRequestLog.ts. The Anthropic names stay exported
+// as aliases for existing callers.
+export type AnthropicBatchRequestLog = BatchRequestLog
+export type AnthropicBatchRequestLoggerInit = BatchRequestLoggerInit
+export const createAnthropicBatchRequestLogger = createBatchRequestLogger
+export { safeJson, safeResponseText }
 
 export interface AnthropicBatchPreviewRequest {
     url: string
@@ -74,83 +49,6 @@ function defaultSleep(ms: number): Promise<void> {
 
 function formatAnthropicResponse(response: AdapterChatResponse): string {
     return formatReasoningParts(response.reasoning) + response.text
-}
-
-export async function safeJson(response: Response): Promise<unknown> {
-    try {
-        return await response.json()
-    } catch {
-        return undefined
-    }
-}
-
-export async function safeResponseText(response: Response): Promise<string> {
-    try {
-        return await response.text()
-    } catch (e) {
-        return e instanceof Error ? e.message : String(e)
-    }
-}
-
-function emitRequestLog(
-    onRequestLog: ((entry: AnthropicBatchRequestLog) => void) | undefined,
-    entry: AnthropicBatchRequestLog,
-): void {
-    if (!onRequestLog) return
-    try {
-        onRequestLog(entry)
-    } catch (e) {
-        // Logging must never affect the request.
-        console.error('[ModelPreset] Anthropic batch logging failed', e)
-    }
-}
-
-export interface AnthropicBatchRequestLoggerInit {
-    source: RequestLogSource
-    /** Generation key the per-message log viewer looks rows up by. */
-    genId: string
-    model: string
-    provider: string
-    /** The transport fetchNative last used (direct or proxy). */
-    route: () => RequestLogRoute | undefined
-}
-
-// Sends batch rows to the server request log (save/request-logs.db). The
-// batch path cannot use the transport-wrapping log scope, which would record
-// every status poll and file the create-batch acknowledgement as the answer.
-// Headers go through as-is; the server masks credentials on ingest, as it
-// does for every other row.
-export function createAnthropicBatchRequestLogger(
-    init: AnthropicBatchRequestLoggerInit,
-): (entry: AnthropicBatchRequestLog) => void {
-    return (entry) => {
-        recordRequestLog({
-            timestamp: entry.startedAt,
-            category: 'llm',
-            source: init.source,
-            chatId: init.genId,
-            generationId: init.genId,
-            model: init.model,
-            provider: init.provider,
-            url: entry.url,
-            method: entry.method,
-            status: entry.status,
-            success: entry.success,
-            aborted: entry.aborted,
-            route: init.route(),
-            streaming: false,
-            durationMs: entry.durationMs,
-            requestHeaders: JSON.stringify(entry.requestHeaders),
-            requestBody: stripInlineMedia(entry.requestBody),
-            responseBody: entry.responseBody === undefined ? undefined : stripInlineMedia(entry.responseBody.trim()),
-            responseType: entry.responseType,
-            errorMessage: entry.errorMessage,
-            inputTokens: entry.usage?.promptTokens,
-            outputTokens: entry.usage?.completionTokens,
-            cachedTokens: entry.usage?.cachedTokens,
-            reasoningTokens: entry.usage?.reasoningTokens,
-        })
-    }
 }
 
 export function anthropicBatchBaseUrl(messagesUrl: string): string {
@@ -192,7 +90,7 @@ function parseBatchStatus(payload: unknown): string | undefined {
     return typeof payload.processing_status === 'string' ? payload.processing_status : undefined
 }
 
-export class AnthropicBatchJob implements ProviderRequestJob {
+export class AnthropicBatchJob implements ProviderBatchJob {
     readonly provider = 'anthropic'
     readonly kind = 'message-batch'
     readonly createdAt: number
@@ -272,7 +170,7 @@ export class AnthropicBatchJob implements ProviderRequestJob {
         if (this.requestLogged) return
         this.requestLogged = true
         const success = result.type === 'success'
-        emitRequestLog(this.onRequestLog, {
+        emitBatchRequestLog(this.onRequestLog, {
             phase: 'result',
             startedAt: this.submittedAt,
             durationMs: Math.max(0, this.now() - this.submittedAt),
@@ -445,7 +343,7 @@ export async function submitAnthropicBatchJob(options: AnthropicBatchSubmitOptio
     // Logged on every outcome: an accepted batch is billed even if nothing
     // ever waits for it, and a rejected one shows Anthropic's error.
     const logSubmit = (outcome: { success: boolean; error?: string; status?: number; body?: string; type?: string; aborted?: boolean }) => {
-        emitRequestLog(options.onRequestLog, {
+        emitBatchRequestLog(options.onRequestLog, {
             phase: 'submit',
             startedAt: submittedAt,
             durationMs: Math.max(0, now() - submittedAt),

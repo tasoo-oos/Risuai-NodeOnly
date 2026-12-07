@@ -1,3 +1,4 @@
+import type { AdapterChatResponse } from 'src/ts/preset/adapter'
 import type { requestDataResponse } from './request'
 
 export type ProviderJobState =
@@ -35,6 +36,24 @@ export interface ProviderRequestJob {
     cancel(): Promise<void>
     wait(options?: ProviderJobWaitOptions): Promise<ProviderJobResult>
     finishMappedResult?(result: ProviderJobResult): void
+}
+
+/** One message's outcome from a provider batch (Anthropic, Vertex). */
+export type ProviderBatchMessageResult =
+    | { type: 'success'; response: AdapterChatResponse }
+    | { type: 'fail'; result: string }
+    | { type: 'canceled'; result?: string }
+
+/**
+ * A provider job that batches a single chat request. waitForResponse exposes
+ * the structured response (tool calls, reasoning, usage) so the batch tool
+ * loop can continue the conversation; wait() returns the formatted text.
+ */
+export interface ProviderBatchJob extends ProviderRequestJob {
+    waitForResponse(options?: {
+        signal?: AbortSignal | null
+        onStatus?: (status: ProviderJobStatus) => void
+    }): Promise<ProviderBatchMessageResult>
 }
 
 export function decorateJob(
