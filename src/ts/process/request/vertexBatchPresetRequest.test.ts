@@ -8,16 +8,18 @@ const h = vi.hoisted(() => ({
     fetchNative: vi.fn(),
     recordRequestLog: vi.fn(),
     tokenCalls: 0,
+    db: {} as Record<string, unknown>,
 }))
 
 vi.mock('src/ts/storage/database.svelte', () => ({
-    getDatabase: () => ({}),
+    getDatabase: () => h.db,
     getCurrentChat: () => undefined,
     getCurrentCharacter: () => undefined,
 }))
 vi.mock('src/ts/globalApi.svelte', () => ({
     fetchNative: (...args: unknown[]) => h.fetchNative(...args),
     globalFetch: vi.fn(),
+    forageStorage: { createAuth: async () => 'test-auth' },
 }))
 vi.mock('src/ts/requestLog', () => ({
     createRequestLogScope: () => ({
@@ -36,6 +38,7 @@ vi.mock('src/ts/status/requestStatus', () => ({
     setStatusTokenCounter: vi.fn(),
     addBadge: vi.fn(),
     markPhase: vi.fn(),
+    clearStatus: vi.fn(),
 }))
 vi.mock('src/ts/plugins/plugins.svelte', () => ({
     pluginProcess: {},
@@ -69,6 +72,7 @@ beforeEach(() => {
     h.fetchNative.mockReset()
     h.recordRequestLog.mockReset()
     h.tokenCalls = 0
+    h.db = {}
 })
 
 const SA_JSON = JSON.stringify({
@@ -350,6 +354,65 @@ describe('requestModelPreset — Vertex batch send', () => {
         expect(calls[1].headers.Authorization).toBe('Bearer ya29.preset')
     })
 
+    test('with server-side requests ON, creates a durable server job instead of a browser batch', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const globalCalls: { url: string, init: RequestInit }[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+            const url = String(input)
+            globalCalls.push({ url, init })
+            if (url === '/api/model-jobs/batch') {
+                return jsonResponse({
+                    jobId: 'server-job-1',
+                    submit: {
+                        url: JOBS_URL,
+                        status: 200,
+                        success: true,
+                        responseBody: JSON.stringify({ name: JOB_NAME }),
+                        startedAt: 100,
+                        durationMs: 5,
+                    },
+                })
+            }
+            throw new Error(`unexpected fetch ${url}`)
+        }) as typeof fetch
+        try {
+            const preset = vertexPreset({})
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real-1' }), preset)
+
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') return
+            expect(res.job.id).toBe('server-job-1')
+            expect(res.job.provider).toBe('vertex-gemini')
+            expect(globalCalls).toHaveLength(1)
+            const body = JSON.parse(String(globalCalls[0].init.body))
+            expect(body).toMatchObject({
+                provider: 'vertex-gemini',
+                chatId: 'chat-real-1',
+                generationId: 'gen-vertex-batch',
+                adapterKind: 'google-gemini',
+                apiRoot: 'https://aiplatform.googleapis.com/v1',
+                jobsUrl: JOBS_URL,
+                modelPath: 'publishers/google/models/gemini-3.8-flash',
+                output: { bucket: 'farm-bucket', prefix: 'risu-batch' },
+            })
+            expect(body.customId).toMatch(/^[A-Za-z0-9_-]+$/)
+            expect(body.serviceAccountJson).toBe(SA_JSON)
+            // The provider batch APIs are not called from the browser on this
+            // path; only the server job endpoint is.
+            expect(h.fetchNative).not.toHaveBeenCalled()
+            // The provider acknowledgement row is still recorded client-side.
+            expect(h.recordRequestLog).toHaveBeenCalledTimes(1)
+            expect(h.recordRequestLog.mock.calls[0][0]).toMatchObject({
+                success: true,
+                url: JOBS_URL,
+                responseBody: expect.stringContaining(JOB_NAME),
+            })
+        } finally {
+            globalThis.fetch = originalFetch
+        }
+    })
+
     test('fails before any storage request when the Batch Output URI is missing', async () => {
         const preset = vertexPreset({ batchOutputUri: undefined })
 
@@ -360,5 +423,103 @@ describe('requestModelPreset — Vertex batch send', () => {
             result: 'Vertex batch needs a valid Batch Output URI (gs://BUCKET/PREFIX) in the preset',
         })
         expect(h.fetchNative).not.toHaveBeenCalled()
+    })
+})
+
+// Anthropic Message Batches go through the same durable server-job endpoint;
+// this covers the Claude path that also exercises the header/body credential
+// handoff (the server must poll/cancel for days with the same x-api-key).
+function anthropicBatchPreset(): ModelPreset {
+    return {
+        id: 'preset-anthropic-batch',
+        name: 'Claude Batch',
+        profileSnapshot: {
+            profileId: 'anthropic-messages:claude-test',
+            profileVersion: 1,
+            providerBaseId: 'anthropic',
+            providerBaseVersion: 1,
+            adapterKind: 'anthropic-messages',
+            auth: { kind: 'x-api-key', fields: ['apiKey'] },
+            endpoint: { kind: 'static', url: 'https://api.anthropic.com/v1/messages' },
+            modelId: 'claude-test',
+            schema: [
+                {
+                    key: 'apiKey', type: 'string', label: 'API Key',
+                    secret: true, mapsTo: { target: 'auth', path: 'apiKey' },
+                },
+                {
+                    key: 'service_tier', type: 'string', label: 'Service Tier',
+                    enum: [
+                        { value: '', label: 'Standard' },
+                        { value: 'batch', label: 'Batch' },
+                    ],
+                    mapsTo: { target: 'body', path: 'service_tier' },
+                },
+            ],
+            uiSchema: { groups: [], fields: [] },
+            defaults: { max_tokens: 4096 },
+            headerTemplate: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+            capabilities: ['streaming'],
+        },
+        userValues: { apiKey: 'sk-ant-test', service_tier: 'batch' },
+        createdAt: 0,
+        updatedAt: 0,
+    }
+}
+
+describe('requestModelPreset — Anthropic batch with server-side requests ON', () => {
+    test('creates a durable server job and hands the prepared batch body to it', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const originalFetch = globalThis.fetch
+        const globalCalls: { url: string, init: RequestInit }[] = []
+        globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+            const url = String(input)
+            globalCalls.push({ url, init })
+            if (url === '/api/model-jobs/batch') {
+                return jsonResponse({
+                    jobId: 'server-anthropic-job',
+                    submit: {
+                        url: 'https://api.anthropic.com/v1/messages/batches',
+                        status: 200,
+                        success: true,
+                        responseBody: JSON.stringify({ id: 'msgbatch_1' }),
+                        startedAt: 200,
+                        durationMs: 7,
+                    },
+                })
+            }
+            throw new Error(`unexpected fetch ${url}`)
+        }) as typeof fetch
+        try {
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real-2' }), anthropicBatchPreset())
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') return
+            expect(res.job.id).toBe('server-anthropic-job')
+            expect(res.job.provider).toBe('anthropic')
+            expect(h.fetchNative).not.toHaveBeenCalled()
+            expect(globalCalls).toHaveLength(1)
+            const body = JSON.parse(String(globalCalls[0].init.body))
+            expect(body).toMatchObject({
+                provider: 'anthropic',
+                chatId: 'chat-real-2',
+                generationId: 'gen-vertex-batch',
+                adapterKind: 'anthropic-messages',
+                batchUrl: 'https://api.anthropic.com/v1/messages/batches',
+                headers: {
+                    'x-api-key': 'sk-ant-test',
+                    'anthropic-version': '2023-06-01',
+                },
+            })
+            expect(body.customId).toMatch(/^[A-Za-z0-9_-]+$/)
+            const submitBody = JSON.parse(body.body)
+            expect(submitBody.requests).toHaveLength(1)
+            expect(submitBody.requests[0].custom_id).toBe(body.customId)
+            // Batch selection is the routing trigger; the batch params drop it.
+            expect(submitBody.requests[0].params).not.toHaveProperty('service_tier')
+            expect(submitBody.requests[0].params.model).toBe('claude-test')
+            expect(h.recordRequestLog).toHaveBeenCalledTimes(1)
+        } finally {
+            globalThis.fetch = originalFetch
+        }
     })
 })

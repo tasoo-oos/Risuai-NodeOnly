@@ -32,6 +32,7 @@ const {
     vertexBatchCreateBody,
     vertexBatchInputLine,
     vertexBatchPollDelayMs,
+    VERTEX_BATCH_POLL_MS,
 } = await import('./vertexGeminiBatchJob')
 
 type BatchRequestLog = import('./batchRequestLog').BatchRequestLog
@@ -718,12 +719,12 @@ describe('VertexGeminiBatchJob happy path', () => {
         expect(logs).toHaveLength(2)
     })
 
-    test('keeps the poll interval schedule as elapsed time crosses 5 and 30 minutes', async () => {
-        expect(vertexBatchPollDelayMs(0)).toBe(10_000)
-        expect(vertexBatchPollDelayMs(299_999)).toBe(10_000)
-        expect(vertexBatchPollDelayMs(300_000)).toBe(30_000)
-        expect(vertexBatchPollDelayMs(1_799_999)).toBe(30_000)
-        expect(vertexBatchPollDelayMs(1_800_000)).toBe(60_000)
+    test('polls at a constant interval regardless of elapsed time', async () => {
+        // No growing backoff: 10 s at submit, 30 min in, and 31 h in.
+        expect(vertexBatchPollDelayMs(0)).toBe(VERTEX_BATCH_POLL_MS)
+        expect(vertexBatchPollDelayMs(300_000)).toBe(VERTEX_BATCH_POLL_MS)
+        expect(vertexBatchPollDelayMs(1_800_000)).toBe(VERTEX_BATCH_POLL_MS)
+        expect(vertexBatchPollDelayMs(31 * 60 * 60 * 1000)).toBe(VERTEX_BATCH_POLL_MS)
 
         for (const jump of [300_000, 1_800_000]) {
             let clock = 0
@@ -747,7 +748,7 @@ describe('VertexGeminiBatchJob happy path', () => {
             })
 
             expect((await job.wait()).type).toBe('success')
-            expect(sleeps).toEqual([10_000, jump === 300_000 ? 30_000 : 60_000])
+            expect(sleeps).toEqual([VERTEX_BATCH_POLL_MS, VERTEX_BATCH_POLL_MS])
         }
     })
 })
