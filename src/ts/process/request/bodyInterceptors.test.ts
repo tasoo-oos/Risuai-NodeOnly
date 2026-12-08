@@ -8,7 +8,7 @@ vi.mock('src/ts/stores.svelte', () => ({
     bodyIntercepterStore: mocks.store,
 }))
 
-import { applyBodyInterceptors, applyBodyInterceptorsToValue, withBodyInterceptors } from './bodyInterceptors'
+import { applyBodyInterceptors, applyBodyInterceptorsToObject, applyBodyInterceptorsToValue, withBodyInterceptors } from './bodyInterceptors'
 
 afterEach(() => {
     mocks.store.length = 0
@@ -135,5 +135,40 @@ describe('withBodyInterceptors', () => {
         const binInit = { method: 'POST', body: bytes }
         await wrapped('https://x', binInit)
         expect((inner.mock.calls[1] as unknown[])[1]).toBe(binInit)
+    })
+})
+
+describe('applyBodyInterceptorsToObject', () => {
+    test('no interceptors returns the same body object', async () => {
+        const body = { model: 'm' }
+        expect(await applyBodyInterceptorsToObject(body, 'preset_anthropic-messages', [])).toBe(body)
+    })
+
+    test('callbacks get a copy, and in-place edits or a returned object both apply', async () => {
+        const body = { model: 'm', max_tokens: 10 }
+        const out = await applyBodyInterceptorsToObject(body, 'preset_anthropic-messages', [
+            { callback: (b) => { b.max_tokens = 20 } },
+            { callback: (b) => ({ ...b, metadata: { tag: 'x' } }) },
+        ])
+        expect(out).toEqual({ model: 'm', max_tokens: 20, metadata: { tag: 'x' } })
+        expect(body).toEqual({ model: 'm', max_tokens: 10 })
+    })
+
+    test('a string-only interceptor still works through the retry', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const out = await applyBodyInterceptorsToObject({ a: 1 }, 'preset_google-gemini', [
+            { callback: (b: string) => b.replace('1', '2').trim() || null },
+        ])
+        // .replace on the object throws; the retry gets the JSON string.
+        expect(out).toEqual({ a: 2 })
+        errorSpy.mockRestore()
+    })
+
+    test('a result that is not a JSON object keeps the original body', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const body = { a: 1 }
+        expect(await applyBodyInterceptorsToObject(body, 't', [{ callback: () => 'not json' }])).toBe(body)
+        expect(await applyBodyInterceptorsToObject(body, 't', [{ callback: () => '[1,2]' }])).toBe(body)
+        errorSpy.mockRestore()
     })
 })

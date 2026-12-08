@@ -32,13 +32,14 @@ import {
     type AdapterChatMessage, type AdapterChatOptions, type AdapterChatResponse,
     type AdapterChatStreamDelta, type AdapterCredential,
     type AdapterToolCall, type AdapterToolDef, type AdapterUsage,
+    type AdapterPreparedRequest,
 } from "src/ts/preset/adapter";
 import { formatReasoningParts } from "src/ts/preset/adapter/reasoning";
 import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "src/ts/preset/types";
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
 import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
-import { withBodyInterceptors } from "./bodyInterceptors";
+import { applyBodyInterceptorsToObject, withBodyInterceptors } from "./bodyInterceptors";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision, presetAnthropicCacheTtl } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
@@ -1120,14 +1121,17 @@ async function createAnthropicPresetBatchJob(
                 initialMessages: options.messages,
                 maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
                 formatReasoning: formatPresetReasoning,
-                prepareNext: (convo, signal) => prepareAnthropicChatRequest(
-                    preset,
-                    {
-                        messages: convo, tools: options.tools, abortSignal: signal, fetchImpl,
-                        anthropicCacheTtl: options.anthropicCacheTtl,
-                    },
-                    credential,
-                    false,
+                prepareNext: async (convo, signal) => interceptPresetBatchBody(
+                    await prepareAnthropicChatRequest(
+                        preset,
+                        {
+                            messages: convo, tools: options.tools, abortSignal: signal, fetchImpl,
+                            anthropicCacheTtl: options.anthropicCacheTtl,
+                        },
+                        credential,
+                        false,
+                    ),
+                    'anthropic-messages',
                 ),
                 submitNext: (nextPrepared) => submitAnthropicBatchJob({
                     prepared: nextPrepared,
@@ -1141,6 +1145,17 @@ async function createAnthropicPresetBatchJob(
             })
             : undefined,
     })
+}
+
+// Body interceptors for a batch request (first turn and every tool-loop
+// turn). Non-batch preset requests get them in the transport
+// (withBodyInterceptors), which a batch bypasses: its provider request body is
+// wrapped into a batch envelope before anything is sent. Runs after batch
+// routing is decided, so an interceptor cannot move a request off the batch
+// path.
+async function interceptPresetBatchBody<P extends AdapterPreparedRequest>(prepared: P, kind: AdapterKind): Promise<P> {
+    const body = await applyBodyInterceptorsToObject(prepared.body, `preset_${kind}`)
+    return body === prepared.body ? prepared : { ...prepared, body }
 }
 
 // Tool execution for both providers' batch tool loops: run the MCP tool and,
@@ -1229,11 +1244,14 @@ async function createVertexPresetBatchJob(
                 initialMessages: options.messages,
                 maxSteps: MODEL_PRESET_MAX_TOOL_STEPS,
                 formatReasoning: formatPresetReasoning,
-                prepareNext: (convo, signal) => prepareGoogleChatRequest(
-                    preset,
-                    { messages: convo, tools: options.tools, abortSignal: signal, fetchImpl },
-                    credential,
-                    false,
+                prepareNext: async (convo, signal) => interceptPresetBatchBody(
+                    await prepareGoogleChatRequest(
+                        preset,
+                        { messages: convo, tools: options.tools, abortSignal: signal, fetchImpl },
+                        credential,
+                        false,
+                    ),
+                    'google-gemini',
                 ),
                 submitNext: (nextPrepared) => submitVertexGeminiBatchJob({
                     body: nextPrepared.body,
@@ -1545,6 +1563,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 false,
             )
             if (shouldUsePreparedAnthropicPresetBatch(preset, prepared)) {
+                const batchPrepared = await interceptPresetBatchBody(prepared, kind)
                 const batchLogger = createBatchRequestLogger({
                     source: logSource,
                     genId,
@@ -1562,7 +1581,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                         credential,
                         batchFetchImpl,
                         arg,
-                        prepared,
+                        batchPrepared,
                         wireModel,
                         arg.realChatId,
                         { report: reportStatus, genId, kind: statusKind },
@@ -1578,7 +1597,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     credential,
                     batchFetchImpl,
                     arg,
-                    prepared,
+                    batchPrepared,
                     wireModel,
                     arg.realChatId,
                     { report: reportStatus, genId, kind: statusKind },
@@ -1599,6 +1618,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             }
             const prepared = await prepareGoogleChatRequest(preset, batchOptions, credential, false)
             if (isVertexBatchHeaderValue(prepared.headers)) {
+                const batchPrepared = await interceptPresetBatchBody(prepared, kind)
                 // Resolve the target before the status wrapper starts: a bad or
                 // missing output URI is a preparation error like any other.
                 const target = resolveVertexGeminiBatchTarget(
@@ -1621,7 +1641,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                         credential,
                         batchFetchImpl,
                         arg,
-                        prepared,
+                        batchPrepared,
                         target,
                         wireModel,
                         authHeaders,
@@ -1639,7 +1659,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     credential,
                     batchFetchImpl,
                     arg,
-                    prepared,
+                    batchPrepared,
                     target,
                     wireModel,
                     authHeaders,
