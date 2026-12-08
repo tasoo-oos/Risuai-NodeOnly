@@ -1599,7 +1599,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         return false
     }
 
-    const req = await requestChatData({
+    let req = await requestChatData({
         formated: formated,
         biasString: biases,
         currentChar: currentChar,
@@ -1633,46 +1633,12 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     let result = ''
     let emoChanged = false
     let resendChat = false
-    const finalizeAssistantMessage = async (msgIndex: number, ttsText: string) => {
-        DBState.db.characters[selectedChar].chats[selectedChat] = runCurrentChatFunction(DBState.db.characters[selectedChar].chats[selectedChat])
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat]
-        const triggerResult = await runTrigger(currentChar, 'output', {chat:currentChat})
-        if(triggerResult && triggerResult.chat){
-            currentChat = normalizeChat(triggerResult.chat)
-        }
-        if(triggerResult && triggerResult.sendAIprompt){
-            resendChat = true
-        }
-        const inlayr = runInlayScreen(currentChar, currentChat.message[msgIndex].data)
-        currentChat.message[msgIndex].data = inlayr.text
-        DBState.db.characters[selectedChar].chats[selectedChat] = currentChat
-        if(inlayr.promise){
-            const t = await inlayr.promise
-            currentChat.message[msgIndex].data = t
-            DBState.db.characters[selectedChar].chats[selectedChat] = currentChat
-        }
-        if(DBState.db.ttsAutoSpeech){
-            await sayTTS(currentChar, ttsText)
-        }
-    }
-    
-    if(abortSignal.aborted === true && req.type !== 'job'){
-        if (realChatId) clearPendingSend(realChatId)
-        return false
-    }
-    if(req.type === 'fail'){
-        throwError(req.result)
-        if (realChatId) clearPendingSend(realChatId)
-        return false
-    }
-    else if(req.type === 'job'){
-        const message = DBState.db.characters[selectedChar].chats[selectedChat].message
-        let msgIndex = message.length
-        let prefix = ''
-        if(arg.continue){
-            msgIndex -= 1
-            prefix = message[msgIndex].data
-        }
+    // A provider job (a batch) is waited out here, then handled as the
+    // whole-text 'success' result it stands for, so it gets the same
+    // editoutput scripts, incomplete-response trim, continue handling, inlay
+    // pass, output trigger, plugin chat-output listeners and TTS. The chat is
+    // read only after the wait, which can last hours.
+    if(req.type === 'job'){
         DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = true
         DBState.db.characters[selectedChar].reloadKeys += 1
 
@@ -1690,8 +1656,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             jobResult = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
         } finally {
             markBatchWait(genKey, false)
-            DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = false
-            DBState.db.characters[selectedChar].reloadKeys += 1
+            const target = DBState.db.characters[selectedChar]
+            if(target?.chats?.[selectedChat]){
+                target.chats[selectedChat].isStreaming = false
+                target.reloadKeys += 1
+            }
         }
 
         if(jobResult.type === 'canceled'){
@@ -1709,33 +1678,23 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             throwError(jobResult.result)
             return false
         }
-
-        if(arg.continue){
-            message[msgIndex].data = prefix + jobResult.result
+        req = {
+            type: 'success',
+            result: jobResult.result,
+            special: req.special,
+            model: req.model,
+            modelLabel: req.modelLabel,
         }
-        else{
-            message.push({
-                role: 'char',
-                data: jobResult.result,
-                saying: currentChar.chaId,
-                time: Date.now(),
-                generationInfo,
-                promptInfo,
-                chatId: generationId,
-            })
-            msgIndex = message.length - 1
-        }
+    }
 
-        result = jobResult.result
-        if(DBState.db.removeIncompleteResponse){
-            result = trimUntilPunctuation(result)
-        }
-        const result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
-        DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
-        result = result2.data
-        emoChanged = result2.emoChanged
-
-        await finalizeAssistantMessage(msgIndex, result)
+    if(abortSignal.aborted === true){
+        if (realChatId) clearPendingSend(realChatId)
+        return false
+    }
+    if(req.type === 'fail'){
+        throwError(req.result)
+        if (realChatId) clearPendingSend(realChatId)
+        return false
     }
     else if(req.type === 'streaming'){
         const reader = req.result.getReader()

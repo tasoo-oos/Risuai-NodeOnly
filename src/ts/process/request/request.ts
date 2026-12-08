@@ -266,10 +266,15 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
             if(da.type === 'job'){
                 return {
                     ...da,
+                    // The job's answer is already paid for (and a server
+                    // batch is claimed once read), so a throwing
+                    // after-replacer is skipped instead of turning it into a
+                    // failure, as on the tool-executed path below.
                     job: mapProviderJobResult(da.job, async (text) => {
                         if(arg.escape) text = risuEscape(text)
                         for(const replacer of pluginV2.replacerafterRequest){
-                            text = await replacer(text, model)
+                            try { text = await replacer(text, model) }
+                            catch(e){ console.error('[ModelPreset] after-replacer failed', e) }
                         }
                         return text
                     }),
