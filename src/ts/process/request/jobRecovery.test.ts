@@ -93,16 +93,21 @@ interface ServerBehavior {
     pendingSends?: any[]
     /** journal body per job id (string, replayed as one chunk) */
     journals?: Record<string, string>
+    /** JSON journal body per job id (batch results are application/json) */
+    jsonJournals?: Record<string, string>
     /** override the stream endpoint's HTTP status per job id */
     streamStatus?: Record<string, number>
     /** successive GET /api/model-jobs/:id responses (last one repeats) */
     jobStates?: Record<string, any[]>
     /** make GET /api/model-jobs/:id reject (status endpoint unreachable) */
     jobStatusUnreachable?: boolean
+    /** fail this many POST /cancel calls before accepting one */
+    cancelFailures?: number
 }
 
 function setupServer(behavior: ServerBehavior) {
     const calls: { url: string, method: string }[] = []
+    let cancelFailures = behavior.cancelFailures ?? 0
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = String(input)
         const method = init?.method ?? 'GET'
@@ -127,10 +132,24 @@ function setupServer(behavior: ServerBehavior) {
             const id = streamMatch[1]
             const status = behavior.streamStatus?.[id] ?? 200
             if (status !== 200) return new Response('down', { status })
+            if (behavior.jsonJournals && behavior.jsonJournals[id] !== undefined) {
+                return new Response(behavior.jsonJournals[id], {
+                    status: 200,
+                    headers: { 'content-type': 'application/json', 'x-model-job-upstream-status': '200' },
+                })
+            }
             return new Response(sseStream(behavior.journals?.[id] ?? ''), {
                 status: 200,
                 headers: { 'content-type': 'text/event-stream', 'x-model-job-upstream-status': '200' },
             })
+        }
+        const cancelMatch = url.match(/^\/api\/model-jobs\/([^/]+)\/cancel$/)
+        if (cancelMatch && method === 'POST') {
+            if (cancelFailures > 0) {
+                cancelFailures -= 1
+                return new Response('cancel unavailable', { status: 502 })
+            }
+            return new Response('{"success":true,"cancelling":true}', { status: 200 })
         }
         const claimMatch = url.match(/^\/api\/model-jobs\/([^/]+)\/claim$/)
         if (claimMatch && method === 'POST') {
@@ -317,6 +336,60 @@ describe('recoverTerminalJob', () => {
         })
         expect(typeof chat.message[0].time).toBe('number')
         expect(char.reloadKeys).toBe(1)
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
+    test('a done batch marked cancel-requested is claimed and discarded', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({
+            jsonJournals: {
+                'job-1': JSON.stringify({ content: [{ type: 'text', text: 'should not appear' }] }),
+            },
+        })
+
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch',
+            batchProvider: 'anthropic',
+            batchState: 'done',
+            batchCancelRequested: true,
+            adapterKind: 'anthropic-messages',
+            streaming: false,
+        }) as any)
+
+        expect(chat.message).toHaveLength(0)
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
+    test('a done server batch job slots the stored provider response', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({
+            jsonJournals: {
+                'job-1': JSON.stringify({
+                    content: [{ type: 'text', text: 'batch answer' }],
+                    usage: { input_tokens: 7, output_tokens: 3 },
+                }),
+            },
+        })
+
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch',
+            batchProvider: 'anthropic',
+            batchState: 'done',
+            adapterKind: 'anthropic-messages',
+            streaming: false,
+        }) as any)
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('batch answer')
+        expect(chat.message[0].generationInfo).toMatchObject({
+            generationId: 'gen-1',
+            inputTokens: 7,
+            outputTokens: 3,
+        })
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
     })
 
@@ -780,7 +853,7 @@ describe('pending-send evaluation', () => {
         await recovery.evaluatePendingSend(record({ createdAt: Date.now() - 30_000 }), new Set())
 
         expect(get(pending.resumableSends).size).toBe(0)
-        expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
+        expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/model-jobs/job-1')).toBe(false)
     })
 
     test('a LIVE generation on the chat means the record protects an in-flight send — untouched', async () => {
@@ -793,7 +866,7 @@ describe('pending-send evaluation', () => {
         await recovery.evaluatePendingSend(record(), new Set())
 
         expect(get(pending.resumableSends).size).toBe(0)
-        expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
+        expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/model-jobs/job-1')).toBe(false)
         genState.endGeneration('chat-1')
     })
 
@@ -834,6 +907,21 @@ describe('pending-send evaluation', () => {
 
         await recovery.evaluatePendingSend(record(), new Set(['chat-1']))
         expect(get(pending.resumableSends).size).toBe(0)
+    })
+
+    test('a young tombstone whose chat already has a live job is cleared immediately', async () => {
+        const { recovery, pending } = await loadModules()
+        const chat = makeChat({ message: [{ role: 'user', data: 'hello?' }] })
+        mocks.db.characters = [makeChar(chat)]
+        const { calls } = setupServer({})
+
+        // Younger than PENDING_SEND_MIN_AGE_MS, but a durable job exists: the
+        // age gate must not delay clearing it until a resend can fire.
+        await recovery.evaluatePendingSend(record({ createdAt: Date.now() }), new Set(['chat-1']))
+        expect(get(pending.resumableSends).size).toBe(0)
+        await vi.waitFor(() => {
+            expect(calls.some((c) => c.url === '/api/pending-sends/chat-1' && c.method === 'DELETE')).toBe(true)
+        })
     })
 
     test('anything after the user turn (reply, error block) means concluded — no flag', async () => {
@@ -1015,6 +1103,170 @@ describe('attachRunningJob', () => {
         await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_MAX_MS * 2)
         const getsAfter = calls.filter((c) => c.method === 'GET' && c.url === '/api/model-jobs/job-1').length
         expect(getsAfter).toBe(getsBefore)
+        status.stopStatusTimer()
+    })
+
+    test('reattaches a durable batch and slots its answer in when it completes', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        setupServer({
+            jsonJournals: {
+                'job-1': JSON.stringify({ content: [{ type: 'text', text: 'batch done' }] }),
+            },
+            jobStates: {
+                'job-1': [
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, batchState: 'running' }),
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, status: 'done', batchState: 'done' }),
+                ],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({
+            jobType: 'batch',
+            batchProvider: 'anthropic',
+            adapterKind: 'anthropic-messages',
+            streaming: false,
+            status: 'running',
+            batchState: 'running',
+        }) as any)
+
+        expect(genState.isChatGenerating('chat-1')).toBe(true)
+        // The reattached batch publishes a batch badge, not a plain background chip.
+        expect(get(status.requestStatuses).get('gen-1')?.badges.some((badge) => badge.key === 'batch')).toBe(true)
+
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('batch done')
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        status.stopStatusTimer()
+    })
+
+    test('Stop on a batch posts /cancel, holds the guard, then releases after the provider confirms', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const { calls } = setupServer({
+            jobStates: {
+                'job-1': [
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, batchState: 'running' }),
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, batchState: 'cancel-requested', batchCancelRequested: true }),
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, status: 'aborted', batchState: 'canceled', batchMessage: 'Batch canceled' }),
+                ],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({
+            jobType: 'batch',
+            batchProvider: 'anthropic',
+            adapterKind: 'anthropic-messages',
+            streaming: false,
+            status: 'running',
+            batchState: 'running',
+        }) as any)
+        expect(genState.abortGeneration('chat-1')).toBe(true)
+        await vi.advanceTimersByTimeAsync(0)
+
+        // Cancel requested, but the provider has not confirmed yet: the chat
+        // stays busy and the job is NOT deleted.
+        expect(calls.some((c) => c.method === 'POST' && c.url === '/api/model-jobs/job-1/cancel')).toBe(true)
+        expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/model-jobs/job-1')).toBe(false)
+        expect(genState.isChatGenerating('chat-1')).toBe(true)
+        const badge = get(status.requestStatuses).get('gen-1')?.badges.find((b) => b.key === 'batch')
+        expect(badge?.tone).toBe('warn')
+
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        expect(chat.message).toHaveLength(0)
+        status.stopStatusTimer()
+    })
+
+    test('a batch that finished after Stop is discarded, not slotted into the chat', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const { calls, claims } = setupServer({
+            jsonJournals: {
+                'job-1': JSON.stringify({ content: [{ type: 'text', text: 'too late' }] }),
+            },
+            jobStates: {
+                'job-1': [
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, batchState: 'running' }),
+                    makeJob({ jobType: 'batch', batchProvider: 'anthropic', adapterKind: 'anthropic-messages', streaming: false, status: 'done', batchState: 'done' }),
+                ],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({
+            jobType: 'batch',
+            batchProvider: 'anthropic',
+            adapterKind: 'anthropic-messages',
+            streaming: false,
+            status: 'running',
+            batchState: 'running',
+        }) as any)
+        genState.abortGeneration('chat-1')
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+
+        expect(chat.message).toHaveLength(0)
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        // Claimed so a later boot does not insert the discarded answer.
+        expect(claims().some((url) => url === '/api/model-jobs/job-1/claim')).toBe(true)
+        expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/model-jobs/job-1')).toBe(false)
+        status.stopStatusTimer()
+    })
+
+    test('Stop on a reattached batch retries a failed /cancel on the next poll', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        mocks.db.characters = [makeChar(makeChat())]
+        const { calls } = setupServer({
+            cancelFailures: 1,
+            jobStates: {
+                'job-1': [
+                    makeJob({ jobType: 'batch', adapterKind: 'anthropic-messages', streaming: false, batchState: 'running' }),
+                    makeJob({ jobType: 'batch', adapterKind: 'anthropic-messages', streaming: false, batchState: 'running' }),
+                    makeJob({ jobType: 'batch', adapterKind: 'anthropic-messages', streaming: false, status: 'aborted', batchState: 'canceled' }),
+                ],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({
+            jobType: 'batch', adapterKind: 'anthropic-messages', streaming: false, status: 'running', batchState: 'running',
+        }) as any)
+        genState.abortGeneration('chat-1')
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+
+        const cancels = calls.filter((c) => c.method === 'POST' && c.url === '/api/model-jobs/job-1/cancel')
+        expect(cancels.length).toBeGreaterThanOrEqual(2)
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        status.stopStatusTimer()
+    })
+
+    test('does not slot in a terminal job another tab already claimed', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const { claims } = setupServer({
+            journals: { 'job-1': OPENAI_SSE },
+            jobStates: {
+                'job-1': [makeJob({ status: 'done', claimed: true })],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({ status: 'running' }) as any)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+
+        expect(chat.message).toHaveLength(0) // Tab A owns the message
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        expect(claims()).toEqual([]) // no second claim either
         status.stopStatusTimer()
     })
 

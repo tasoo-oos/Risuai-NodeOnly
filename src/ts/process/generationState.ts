@@ -23,6 +23,13 @@ export interface GenState {
     kind: 'live' | 'background'
     abortController?: AbortController
     startedAt: number
+    // True while this chat's send is waiting out a provider batch job. Stop
+    // aborts the signal and the batch status wrapper asks the server/provider
+    // to cancel, but the provider may take minutes to confirm. The entry must
+    // NOT be force-released after STOP_GRACE_MS: the batch wait owns its own
+    // release, and a force-release would drop a live batch cancel and warn
+    // about a generation that is doing exactly what it was told to do.
+    batchWait?: boolean
 }
 
 export const generationStates = writable<Map<string, GenState>>(new Map())
@@ -116,6 +123,21 @@ export function endGeneration(chatKey: string, opts?: { keepPendingAbort?: boole
 
 export const STOP_GRACE_MS = 8000
 
+// Mark/unmark the batch wait on an existing generation entry. Called by the
+// send pipeline around `job.wait()`; a no-op when the entry is gone (the send
+// already ended).
+export function markBatchWait(chatKey: string, active: boolean): void {
+    const entry = get(generationStates).get(chatKey)
+    if (!entry || (entry.batchWait === true) === active) return
+    generationStates.update((m) => {
+        const cur = m.get(chatKey)
+        if (!cur) return m
+        const next = new Map(m)
+        next.set(chatKey, { ...cur, batchWait: active })
+        return next
+    })
+}
+
 // Stop that cannot be ignored. abortGeneration only signals the controller; a
 // pipeline stuck in an await that ignores the signal (a stalled plugin stream,
 // a half-open connection) never reaches its endGeneration, and the global send
@@ -133,6 +155,11 @@ export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForc
     setTimeout(() => {
         const current = get(generationStates).get(chatKey)
         if (!current || current.generationId !== target.generationId) return
+        // A batch cancel is still waiting for the provider to confirm. Leave
+        // the entry alone (no warning, no 8-second release); the batch wait's
+        // own completion ends it, and a refresh reattaches through the server
+        // job instead of re-sending.
+        if (current.batchWait) return
         if (endGeneration(chatKey, { generationId: target.generationId })) {
             opts.onForceReleased?.(chatKey)
         }
