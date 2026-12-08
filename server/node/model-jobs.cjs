@@ -469,10 +469,10 @@ function createModelJobs(opts = {}) {
     const stmtInsertBatch = db.prepare(`
         INSERT INTO model_jobs (
             id, chat_id, generation_id, adapter_kind, model, model_label, target_origin,
-            kind, streaming, input_tokens, output_tokens, max_context, status, created_at,
+            kind, streaming, input_tokens, output_tokens, max_context, escape_output, status, created_at,
             job_type, batch_provider, batch_state, batch_message, batch_meta, batch_credential,
             batch_cancel_requested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'main', 0, ?, ?, ?, 'running', ?, 'batch', ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'main', 0, ?, ?, ?, ?, 'running', ?, 'batch', ?, ?, ?, ?, ?, ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
     const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
@@ -1213,6 +1213,7 @@ function createModelJobs(opts = {}) {
                 Number.isFinite(arg.inputTokens) ? Math.max(0, Math.round(arg.inputTokens)) : null,
                 Number.isFinite(arg.outputTokens) ? Math.max(0, Math.round(arg.outputTokens)) : null,
                 Number.isFinite(arg.maxContext) ? Math.max(0, Math.round(arg.maxContext)) : null,
+                arg.escapeOutput ? 1 : 0,
                 createdAt,
                 provider,
                 'submitted',
@@ -1517,6 +1518,7 @@ function createModelJobs(opts = {}) {
                 inputTokens: req.body?.inputTokens,
                 outputTokens: req.body?.outputTokens,
                 maxContext: req.body?.maxContext,
+                escapeOutput: !!req.body?.escapeOutput,
                 timeoutMs: req.body?.timeoutMs,
                 customId: req.body?.customId,
                 batchUrl: req.body?.batchUrl,

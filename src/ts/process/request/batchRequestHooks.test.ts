@@ -260,6 +260,8 @@ describe('Model Preset batch requests run body interceptors', () => {
             const params = JSON.parse(server.calls[0].body).requests[0].params
             expect(params.metadata).toEqual({ user_id: 'plugin' })
             expect(params).not.toHaveProperty('service_tier')
+            // Recorded so recovery escapes the answer like the live mapping.
+            expect(server.calls[0].escapeOutput).toBe(true)
         } finally {
             server.restore()
         }
@@ -291,6 +293,7 @@ describe('Model Preset batch requests run body interceptors', () => {
             expect(res.type).toBe('job')
             expect(types).toEqual(['preset_google-gemini'])
             expect(server.calls[0].body.generationConfig.temperature).toBe(0.5)
+            expect(server.calls[0].escapeOutput).toBe(false)
         } finally {
             server.restore()
         }
