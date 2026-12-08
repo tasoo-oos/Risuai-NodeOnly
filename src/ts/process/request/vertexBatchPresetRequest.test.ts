@@ -522,4 +522,20 @@ describe('requestModelPreset — Anthropic batch with server-side requests ON', 
             globalThis.fetch = originalFetch
         }
     })
+
+    test('a failed batch create is not retried by the outer request loop', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') return jsonResponse({ error: 'upstream timed out' }, 502)
+            throw new Error(`unexpected fetch ${url}`)
+        }) as typeof fetch
+        try {
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real-3' }), anthropicBatchPreset())
+            expect(res).toMatchObject({ type: 'fail', result: 'upstream timed out', noRetry: true })
+        } finally {
+            globalThis.fetch = originalFetch
+        }
+    })
 })

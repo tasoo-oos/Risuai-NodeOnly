@@ -861,7 +861,17 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
                 })
             })
         }
-        return { type: 'fail', result: submission.error, model: wireModel, modelLabel: preset.name }
+        return {
+            type: 'fail',
+            result: submission.error,
+            model: wireModel,
+            modelLabel: preset.name,
+            // Not retried by requestChatData: a failed create can still have
+            // been accepted (lost response, missing batch id), so a resend
+            // could start a second billed batch, and a server job left running
+            // makes the resend hit the per-chat guard anyway.
+            noRetry: true,
+        }
     }
     if (abortSignal?.aborted) {
         try {
