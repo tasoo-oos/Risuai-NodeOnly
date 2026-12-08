@@ -114,6 +114,7 @@ describe('model-jobs server-side batch jobs', () => {
             batchUrl,
             headers: { 'x-api-key': 'secret-key-DO-NOT-KEEP', 'anthropic-version': '2023-06-01' },
             body: JSON.stringify({ requests: [{ custom_id: 'cid', params: { model: 'claude-test' } }] }),
+            escapeOutput: true,
         })
         expect(created.error).toBeUndefined()
         expect(created.submit).toMatchObject({ status: 200, success: true })
@@ -125,6 +126,10 @@ describe('model-jobs server-side batch jobs', () => {
         expect(done.batchProvider).toBe('anthropic')
         expect(done.contentType).toBe('application/json')
         expect(done.upstreamStatus).toBe(200)
+        // Recovery post-processes a batch answer like a whole non-streaming
+        // result, escaping it when the live run would have.
+        expect(done.streaming).toBe(false)
+        expect(done.escapeOutput).toBe(true)
         const journal = JSON.parse(fs.readFileSync(store.journalPath(created.jobId), 'utf-8'))
         expect(journal).toEqual(message)
         // The credential is only needed while the provider job can still be
@@ -406,6 +411,7 @@ describe('model-jobs batch HTTP routes', () => {
                     batchUrl,
                     headers: { 'x-api-key': 'secret-http' },
                     body: JSON.stringify({ requests: [{ custom_id: 'cid', params: {} }] }),
+                    escapeOutput: true,
                 }),
             })
             expect(created.status).toBe(200)
@@ -431,6 +437,7 @@ describe('model-jobs batch HTTP routes', () => {
             const statusJson = await status.json()
             expect(statusJson.batchState).toBe('cancel-requested')
             expect(statusJson.batchCancelRequested).toBe(true)
+            expect(statusJson.escapeOutput).toBe(true)
             // The stored credential is never returned by the API.
             expect(JSON.stringify(statusJson)).not.toContain('secret-http')
 

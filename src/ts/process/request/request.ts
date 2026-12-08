@@ -980,6 +980,9 @@ async function submitAnthropicBatchOnServer(args: {
         inputTokens: args.arg.generationInfo?.inputTokens,
         outputTokens: args.arg.generationInfo?.outputTokens,
         maxContext: args.arg.generationInfo?.maxContext,
+        // Recovery escapes a recovered answer the way requestChatData's job
+        // mapping escapes a live one (chat escapeOutput).
+        escapeOutput: args.arg.escape === true,
         timeoutMs: DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS,
         customId,
         batchUrl,
@@ -1033,6 +1036,9 @@ async function submitVertexBatchOnServer(args: {
         inputTokens: args.arg.generationInfo?.inputTokens,
         outputTokens: args.arg.generationInfo?.outputTokens,
         maxContext: args.arg.generationInfo?.maxContext,
+        // Recovery escapes a recovered answer the way requestChatData's job
+        // mapping escapes a live one (chat escapeOutput).
+        escapeOutput: args.arg.escape === true,
         timeoutMs: DEFAULT_VERTEX_BATCH_TIMEOUT_MS,
         customId,
         apiRoot: args.target.endpoint.apiRoot,

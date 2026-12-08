@@ -103,6 +103,9 @@ export interface ServerBatchCreateRequest {
     inputTokens?: number
     outputTokens?: number
     maxContext?: number
+    /** The live run risuEscape()s the answer (chat escapeOutput); recorded
+     *  so a recovered answer is escaped the same way. */
+    escapeOutput?: boolean
     timeoutMs?: number
     customId: string
     // Anthropic

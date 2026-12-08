@@ -292,6 +292,28 @@ describe('recoverTerminalJob', () => {
         expect(chat.message[0].data).toBe(`${escaped}!`)
     })
 
+    test('a recovered batch answer is escaped and replaced like the live job mapping', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        mocks.afterReplacers.add(async (content) => `${content}!`)
+        setupServer({
+            journals: {
+                'job-1': JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: '{b}' }] }),
+            },
+        })
+
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch',
+            adapterKind: 'anthropic-messages',
+            streaming: false,
+            escapeOutput: true,
+        }) as any)
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('\uE9B8b\uE9B9!')
+    })
+
     test('escapeOutput is ignored on a plain streaming job, which the live run never escapes', async () => {
         const { recovery } = await loadModules()
         const chat = makeChat()
