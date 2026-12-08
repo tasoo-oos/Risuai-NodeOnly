@@ -33,6 +33,7 @@ src/ts/process/request/presetBatchToolLoop.test.ts
 src/ts/process/request/vertexGeminiBatchJob.ts
 src/ts/process/request/vertexGeminiBatchJob.test.ts
 src/ts/process/request/vertexBatchPresetRequest.test.ts
+src/ts/process/request/requestJobPostProcess.test.ts
 src/ts/preset/registry/vertexBatchTier.ts
 src/ts/preset/registry/vertexBatchTier.test.ts
 src/ts/preset/adapter/googleGemini.ts
@@ -120,6 +121,7 @@ src/ts/process/generationState.ts
 src/ts/process/generationState.test.ts
 src/ts/process/request/requestPresetJob.test.ts
 src/ts/process/request/requestRetry.test.ts
+src/ts/process/request/batchRequestHooks.test.ts
 
 # Fixed-interval retry for Google 429 on model presets
 src/ts/process/request/rateLimitRetry.ts
