@@ -249,6 +249,8 @@ describe('recoverTerminalJob', () => {
         expect(chat.message).toHaveLength(1)
         expect(chat.message[0].data).toBe('PLAIN')
         expect(seen).toEqual(['model'])
+        // The rest of the output pipeline runs when the chat is open.
+        expect(chat.message[0].recoveredOutputPending).toBe(true)
     })
 
     test('streaming job stays raw: a live streaming run never gets afterRequest replacers', async () => {
@@ -473,6 +475,8 @@ describe('recoverTerminalJob', () => {
 
         expect(chat.message).toHaveLength(1)
         expect(chat.message[0].data).toBe('Hello, and then some more') // recovered 'Hello' is shorter
+        // The live run already finished it, pipeline included.
+        expect(chat.message[0]).not.toHaveProperty('recoveredOutputPending')
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
     })
 
@@ -487,6 +491,7 @@ describe('recoverTerminalJob', () => {
 
         expect(chat.message).toHaveLength(1) // filled, not duplicated
         expect(chat.message[0].data).toBe('Hello')
+        expect(chat.message[0].recoveredOutputPending).toBe(true)
         expect(char.reloadKeys).toBe(1)
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
     })

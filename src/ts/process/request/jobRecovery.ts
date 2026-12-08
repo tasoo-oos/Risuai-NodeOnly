@@ -41,15 +41,15 @@ import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter
 // rendering without transport changes — but rebuilding the live write loop
 // (index.svelte.ts) out-of-band is deliberately out of scope here.
 //
-// Recovered text is the RAW model output (reasoning-prefixed exactly like a
-// live run would have saved). Live-generation extras — editoutput scripts,
-// triggers, emotion detection, translate, TTS, auto-continue — are not
-// replayed: they are live-pipeline behavior, and re-running them out of band
-// could fire side effects on a chat the user is not even looking at. The
-// requestChatData post-processing of a whole result is the exception: the
-// escapeOutput escape and the plugin afterRequest replacers are pure text
-// transforms the live run applies before the text reaches the chat, so a
-// recovered response gets them too (applyLivePostProcess).
+// Recovered text is the model output (reasoning-prefixed exactly like a live
+// run would have saved) after the requestChatData post-processing of a whole
+// result: the escapeOutput escape and the plugin afterRequest replacers are
+// pure text transforms, applied here (applyLivePostProcess). The rest of the
+// live output pipeline (editoutput scripts, output trigger, plugin chat-output
+// listeners, TTS, auto-continue) reads the selected chat's context, so it is
+// NOT run out of band here: the slotted message is marked
+// recoveredOutputPending and the chat screen runs that pipeline once the chat
+// is open (process/recoveredReply.ts).
 
 export interface ModelJobRecord {
     id: string
@@ -360,6 +360,7 @@ function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: str
         time: Date.now(),
         chatId: job.generationId ?? uuidv4(),
         generationInfo: recoveredGenerationInfo(job, usage),
+        recoveredOutputPending: true,
     }
     if (loc.char.chaId) message.saying = loc.char.chaId
     loc.chat.message.push(message)
@@ -511,6 +512,8 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     const message = loc.chat.message[index]
     if (!message || (message.data?.length ?? 0) >= text.length) return false
     message.data = text
+    // The live run died before its output pipeline; the chat screen runs it.
+    message.recoveredOutputPending = true
     bumpReload(loc)
     return true
 }
