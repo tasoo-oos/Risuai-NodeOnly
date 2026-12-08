@@ -82,6 +82,28 @@ export async function applyBodyInterceptorsToValue(
     return runInterceptors(body, type, interceptors)
 }
 
+// Object-body form for the model-preset batch paths. A batch never sends the
+// provider request body on its own: Anthropic Message Batches nest it as
+// `params`, Vertex batch prediction uploads it as a JSONL line. Intercepting
+// the body before it is wrapped gives plugins the same per-request body (and
+// `preset_<adapterKind>` tag) a non-batch preset request gets, and the batch
+// submission, its request log and the server job all carry the intercepted
+// body. The body is passed as a copy, like the serialized forms; a result
+// that is not a JSON object keeps the original body.
+export async function applyBodyInterceptorsToObject(
+    body: Record<string, unknown>,
+    type: string,
+    interceptors: readonly BodyInterceptor[] = bodyIntercepterStore,
+): Promise<Record<string, unknown>> {
+    if (interceptors.length === 0) return body
+    const out = parseJsonBody(await applyBodyInterceptors(JSON.stringify(body), type, interceptors))
+    if (!isJsonContainer(out) || Array.isArray(out)) {
+        console.error(`[bodyInterceptors] ${type}: interceptors did not return a JSON object; keeping the original body`)
+        return body
+    }
+    return out as Record<string, unknown>
+}
+
 // fetch wrapper for the model-preset transports (proxied and server-job).
 // Adapters call fetchImpl directly and never pass through fetchNative's
 // interceptor step, so without this the interceptors never saw a preset

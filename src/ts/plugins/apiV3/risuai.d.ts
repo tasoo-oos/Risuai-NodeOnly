@@ -1989,7 +1989,8 @@ interface RisuaiPluginAPI {
      * `type` names the request path: classic providers use tags such as `openai_streaming`,
      * `anthropic_streaming` or `gemini_base`; model-preset requests (including server-side
      * jobs) use `preset_<adapterKind>`, e.g. `preset_openai-compatible`,
-     * `preset_anthropic-messages`, `preset_google-gemini`.
+     * `preset_anthropic-messages`, `preset_google-gemini`. For a batch request the callback
+     * receives the provider request body before it is wrapped into the batch.
      *
      * @param callback - Function that receives the request body and request type, and returns the modified body
      * @returns Object with an `id` for later unregistration, or null if permission was denied
