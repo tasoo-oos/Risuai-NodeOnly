@@ -119,6 +119,20 @@ function promptCbsSources(char:character, chat:Chat):string[] {
     ])]
 }
 
+// Waits out an auxiliary request's provider job (a batch preset bound to the
+// emotion slot) inside a send. Like the main batch wait, Stop only asks the
+// provider to cancel, so the chat's guard is kept until the job settles
+// instead of being force-released after STOP_GRACE_MS.
+async function resolveSendAuxJob(rq: Awaited<ReturnType<typeof requestChatData>>, genKey: string, signal: AbortSignal) {
+    if (rq.type !== 'job') return rq
+    markBatchWait(genKey, true)
+    try {
+        return await resolveRequestJob(rq, signal)
+    } finally {
+        markBatchWait(genKey, false)
+    }
+}
+
 export async function sendChat(chatProcessIndex = -1, arg:Parameters<typeof runSendChat>[1] = {}):Promise<boolean> {
     const target = getSendTarget()
     try {
@@ -1640,6 +1654,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // pass, output trigger, plugin chat-output listeners and TTS. The chat is
     // read only after the wait, which can last hours.
     if(req.type === 'job'){
+        // A 'job' response is always an already-submitted (billed) provider
+        // job, so it must never be auto-resent. Drop the resumable-send
+        // tombstone now, not after the (hours-long) wait: a browser-side
+        // batch has no server job row, so another tab's discovery would
+        // otherwise flag this chat resumable and resend it. A server batch
+        // is recovered from its own job row instead.
+        if (realChatId) clearPendingSend(realChatId)
         DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = true
         DBState.db.characters[selectedChar].reloadKeys += 1
 
@@ -1665,9 +1686,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
 
         if(jobResult.type === 'canceled'){
-            // A stopped batch must not leave the resumable-send tombstone
-            // behind: a later discovery would auto-resend it and start a
-            // second billed batch.
+            // Best-effort repeat of the entry clear (fire-and-forget).
             if (realChatId) clearPendingSend(realChatId)
             return false
         }
@@ -2019,13 +2038,15 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // Stop can land while the output triggers above were still running.
     if(igp && !abortSignal.aborted){
         const igpFormated = parseChatML(igp)
-        const rq = await requestChatData({
+        // A batch preset on the emotion slot returns a job: wait it out
+        // (Stop cancels it) and append only a text answer.
+        const rq = await resolveSendAuxJob(await requestChatData({
             formated: igpFormated,
             bias: {}
-        },'emotion', abortSignal)
+        },'emotion', abortSignal), genKey, abortSignal)
 
-        if(!abortSignal.aborted){
-            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+        if(!abortSignal.aborted && rq.type === 'success'){
+            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq.result
         }
     }
 
@@ -2250,7 +2271,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 currentChar: currentChar,
                 maxTokens: 30,
             }, 'emotion', abortSignal)
-            rq = await resolveRequestJob(rq, abortSignal)
+            rq = await resolveSendAuxJob(rq, genKey, abortSignal)
 
             if(rq.type === 'fail'){
                 if (realChatId) clearPendingSend(realChatId)

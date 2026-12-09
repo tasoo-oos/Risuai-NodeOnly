@@ -27,6 +27,7 @@ const {
     createAnthropicBatchAdapter,
     createVertexBatchAdapter,
     createGoogleTokenProvider,
+    parseServiceAccountJson,
 } = require('./batch-jobs.cjs');
 
 const MODEL_JOB_DEFAULT_TIMEOUT_MS = 600000;
@@ -79,8 +80,12 @@ function hasUnsafeUrlChars(value) {
     return /[\\%\s\x00-\x1f\x7f]/.test(value);
 }
 
-function hasDotSegment(pathname) {
-    return pathname.split('/').some((segment) => segment === '.' || segment === '..');
+// Checked on the RAW input: WHATWG URL parsing already resolves `/./` and
+// `/../`, so the parsed pathname can never show them. Percent-encoded dots
+// never get here (`%` is rejected by hasUnsafeUrlChars).
+function hasDotSegment(raw) {
+    const beforeQuery = raw.split(/[?#]/, 1)[0];
+    return beforeQuery.split('/').some((segment) => segment === '.' || segment === '..');
 }
 
 // Same-origin, no credentials in the URL, no query/fragment (query strings are
@@ -93,6 +98,9 @@ function parseSafeHttpUrl(value, label) {
     const trimmed = value.trim();
     if (hasUnsafeUrlChars(trimmed)) {
         throw new Error(`${label} contains invalid characters`);
+    }
+    if (hasDotSegment(trimmed)) {
+        throw new Error(`${label} must not contain dot segments`);
     }
     let parsed;
     try {
@@ -108,9 +116,6 @@ function parseSafeHttpUrl(value, label) {
     }
     if (parsed.search || parsed.hash) {
         throw new Error(`${label} must not contain a query string or fragment`);
-    }
-    if (hasDotSegment(parsed.pathname)) {
-        throw new Error(`${label} must not contain dot segments`);
     }
     return parsed;
 }
@@ -198,6 +203,10 @@ function validateVertexBatchPayload(arg, customId) {
     if (typeof arg.serviceAccountJson !== 'string' || arg.serviceAccountJson.length === 0) {
         throw new Error('Vertex batch needs a service account credential');
     }
+    // Parse now so a malformed key or a disallowed token_uri is a 400 before
+    // the journal, the credential-bearing row and the pending-send deletion.
+    // The error messages never echo key material.
+    parseServiceAccountJson(arg.serviceAccountJson);
     return {
         adapterKind: 'google-gemini',
         targetOrigin: jobsUrl.origin + jobsUrl.pathname,
@@ -478,17 +487,21 @@ function createModelJobs(opts = {}) {
     const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
     const stmtSetUpstream = db.prepare(`UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ?`);
     const stmtFinalize = db.prepare(`UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ? WHERE id = ?`);
+    // The whole terminal transition is ONE statement: status, meta (final
+    // logs/ref) and the credential wipe commit together, so a crash can never
+    // leave a terminal row that still holds the credential. `status =
+    // 'running'` makes it a compare-and-swap: exactly one finalizer wins.
     const stmtFinalizeBatch = db.prepare(`
         UPDATE model_jobs
         SET status = ?, error = ?, ended_at = ?, bytes = ?, upstream_status = ?, content_type = ?,
-            batch_state = ?, batch_message = ?, claimed = ?
-        WHERE id = ?
+            batch_state = ?, batch_message = ?, claimed = ?,
+            batch_meta = COALESCE(?, batch_meta), batch_credential = NULL
+        WHERE id = ? AND status = 'running'
     `);
     const stmtSetBatchState = db.prepare(`UPDATE model_jobs SET batch_state = ?, batch_message = ? WHERE id = ?`);
     const stmtSetBatchMeta = db.prepare(`UPDATE model_jobs SET batch_meta = ? WHERE id = ?`);
     const stmtSetBatchCancel = db.prepare(`UPDATE model_jobs SET batch_cancel_requested_at = COALESCE(batch_cancel_requested_at, ?) WHERE id = ?`);
-    const stmtClearBatchCredential = db.prepare(`UPDATE model_jobs SET batch_credential = NULL WHERE id = ?`);
-    const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1 WHERE id = ?`);
+    const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1 WHERE id = ? AND claimed = 0`);
     const stmtDelete = db.prepare(`DELETE FROM model_jobs WHERE id = ?`);
     // Recovery views are MAIN-only: an aux journal is not a chat message, so
     // recovering it would insert garbage into a chat (the failure mode the
@@ -906,16 +919,20 @@ function createModelJobs(opts = {}) {
         if (closed) return false;
         const row = stmtGet.get(jobId);
         if (!row || row.status !== 'running') return false;
-        const meta = options.meta ?? readBatchMeta(row);
+        // A copy: if this UPDATE throws, the caller's retry (e.g. the crash
+        // handler finalizing as failed) must not inherit this attempt's log.
+        const meta = { ...(options.meta ?? readBatchMeta(row)) };
         if (options.resultLog) {
             meta.log = { ...(meta.log ?? {}), result: options.resultLog };
         }
-        if (meta.ref || meta.log) writeBatchMeta(jobId, meta);
         const batchState = status === 'done' ? 'done' : status === 'aborted' ? 'canceled' : 'failed';
         const batchMessage = status === 'done'
             ? 'Batch completed'
             : (error || (status === 'aborted' ? 'Batch canceled' : 'Batch failed'));
-        stmtFinalizeBatch.run(
+        // The credential is only needed while the provider job can still be
+        // polled/cancelled, so the terminal UPDATE clears it (the row's
+        // journal is deleted at rotation time as before).
+        const info = stmtFinalizeBatch.run(
             status,
             error ?? null,
             now(),
@@ -925,20 +942,45 @@ function createModelJobs(opts = {}) {
             batchState,
             batchMessage,
             options.claimed === true ? 1 : (row.claimed ? 1 : 0),
+            meta.ref || meta.log ? JSON.stringify(meta) : null,
             jobId,
         );
-        // The credential is only needed while the provider job can still be
-        // polled/cancelled. Clear it at the terminal transition (and delete
-        // the row's journal at rotation time as before).
-        stmtClearBatchCredential.run(jobId);
+        activeBatchRunners.delete(jobId);
+        if (info.changes === 0) return false;
         // secure_delete zeroes the page in the main DB, but the previous
         // credential bytes can still sit in a WAL frame. Checkpoint+truncate
-        // once at the terminal transition (batches are long-lived and rare).
+        // once, after the terminal UPDATE committed (batches are rare).
         if (row.batch_credential != null) {
             try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* busy */ }
         }
-        activeBatchRunners.delete(jobId);
         return true;
+    }
+
+    // Poll-interval sleep that cancelBatchJob() and close() can cut short. A
+    // wake that lands while the loop is mid-request (no sleep to abort) is
+    // remembered in `wakePending` and skips exactly one following sleep, so a
+    // cancel is delivered on the next pass without ever busy-looping. The
+    // timer is unref'd: a pending poll must not keep the process alive.
+    async function sleepRunner(runner) {
+        if (closed) return;
+        if (runner.wakePending) {
+            runner.wakePending = false;
+            return;
+        }
+        const controller = new AbortController();
+        runner.wake = controller;
+        try {
+            await sleep(batchPollMs, undefined, { signal: controller.signal, ref: false });
+        } catch (error) {
+            if (error?.name !== 'AbortError') throw error;
+        } finally {
+            if (runner.wake === controller) runner.wake = undefined;
+        }
+    }
+
+    function wakeRunner(runner) {
+        if (runner.wake) runner.wake.abort();
+        else runner.wakePending = true;
     }
 
     async function runBatchLoop(jobId, meta, credential, adapter, runner) {
@@ -953,13 +995,13 @@ function createModelJobs(opts = {}) {
             if (pollTransientSince == null) pollTransientSince = now();
             return now() - pollTransientSince <= MODEL_BATCH_TRANSIENT_WINDOW_MS;
         };
-        const failAfterPollTransient = (jobIdForError, message) => {
+        const failAfterPollTransient = (jobIdForError, message, resultLog) => {
             if (recordPollTransient()) return true;
             finalizeBatch(
                 jobIdForError,
                 runner.cancelRequested ? 'aborted' : 'failed',
                 runner.cancelRequested ? 'Batch canceled' : message,
-                { meta },
+                { meta, resultLog },
             );
             return false;
         };
@@ -990,6 +1032,7 @@ function createModelJobs(opts = {}) {
                         // terminal state and discards the result.
                         if (!error?.transient) runner.cancelDelivered = true;
                     }
+                    if (closed) return;
                     setBatchState(jobId, 'cancel-requested', 'Cancel requested; waiting for the provider');
                 }
 
@@ -1010,9 +1053,10 @@ function createModelJobs(opts = {}) {
                 try {
                     poll = await adapter.poll(meta.ref);
                 } catch (error) {
+                    if (closed) return;
                     const message = error instanceof Error ? error.message : String(error);
-                    if (error?.transient && failAfterPollTransient(jobId, message)) {
-                        await sleep(batchPollMs);
+                    if (error?.transient && failAfterPollTransient(jobId, message, error?.log)) {
+                        await sleepRunner(runner);
                         continue;
                     }
                     if (error?.transient) return;
@@ -1024,6 +1068,7 @@ function createModelJobs(opts = {}) {
                     );
                     return;
                 }
+                if (closed) return;
                 pollTransientSince = null;
                 if (poll.log) {
                     // Kept in memory only: the finalize step persists it. A
@@ -1039,7 +1084,7 @@ function createModelJobs(opts = {}) {
                             ? 'Cancel requested; waiting for the provider'
                             : (poll.message ?? 'Batch running'),
                     );
-                    await sleep(batchPollMs);
+                    await sleepRunner(runner);
                     continue;
                 }
 
@@ -1057,7 +1102,7 @@ function createModelJobs(opts = {}) {
                     return;
                 }
                 if (poll.kind !== 'succeeded') {
-                    await sleep(batchPollMs);
+                    await sleepRunner(runner);
                     continue;
                 }
 
@@ -1074,7 +1119,7 @@ function createModelJobs(opts = {}) {
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
                     if (error?.transient && recordReadTransient()) {
-                        await sleep(batchPollMs);
+                        await sleepRunner(runner);
                         continue;
                     }
                     finalizeBatch(
@@ -1127,6 +1172,10 @@ function createModelJobs(opts = {}) {
                     : (error instanceof Error ? error.message : String(error)),
                 { meta },
             );
+        } finally {
+            // Also covers exits that do not finalize (row finalized or deleted
+            // elsewhere), so a dead runner never swallows a later cancel.
+            if (activeBatchRunners.get(jobId) === runner) activeBatchRunners.delete(jobId);
         }
     }
 
@@ -1136,11 +1185,23 @@ function createModelJobs(opts = {}) {
             cancelRequested: cancelRequested === true,
             cancelRequestedAt: cancelRequested === true ? now() : undefined,
             cancelDelivered: false,
+            wake: undefined,
+            wakePending: false,
         };
         activeBatchRunners.set(jobId, runner);
         void runBatchLoop(jobId, meta, credential, adapter, runner).catch((error) => {
             if (logger) logger.error('[model-jobs] batch runner crashed', error);
-            finalizeBatch(jobId, 'failed', error instanceof Error ? error.message : String(error), { meta });
+            // A throw here would be an unhandled rejection (process crash).
+            try {
+                finalizeBatch(
+                    jobId,
+                    runner.cancelRequested ? 'aborted' : 'failed',
+                    runner.cancelRequested ? 'Batch canceled' : (error instanceof Error ? error.message : String(error)),
+                    { meta },
+                );
+            } catch (finalizeError) {
+                if (logger) logger.error('[model-jobs] batch finalize failed', finalizeError);
+            }
         });
     }
 
@@ -1287,13 +1348,26 @@ function createModelJobs(opts = {}) {
         const row = stmtGet.get(jobId);
         if (!row) return { error: 'Job not found', httpStatus: 404 };
         if (row.job_type !== 'batch') return { error: 'Not a batch job', httpStatus: 400 };
-        if (row.status !== 'running') return { success: true, status: row.status };
+        if (row.status !== 'running') {
+            // The provider finished just before Stop arrived. Nobody has
+            // collected the answer yet, so record the cancel on the row: every
+            // observer (another tab's poller, boot recovery) then discards it
+            // instead of slotting an answer the user stopped.
+            if (!row.claimed && (row.status === 'done' || row.status === 'failed')) {
+                stmtSetBatchCancel.run(now(), jobId);
+            }
+            return { success: true, status: row.status };
+        }
         const at = now();
         stmtSetBatchCancel.run(at, jobId);
         const runner = activeBatchRunners.get(jobId);
-        if (runner) {
+        if (runner && !runner.cancelRequested) {
             runner.cancelRequested = true;
             if (runner.cancelRequestedAt == null) runner.cancelRequestedAt = at;
+            // Deliver the cancel now rather than after the poll interval.
+            // Only on the first request: a repeated Stop must not bypass the
+            // retry interval of a failing cancel or force extra polls.
+            wakeRunner(runner);
         }
         setBatchState(jobId, 'cancel-requested', 'Cancel requested; waiting for the provider');
         return { success: true, cancelling: true };
@@ -1343,8 +1417,11 @@ function createModelJobs(opts = {}) {
         const row = stmtGet.get(jobId);
         if (!row) return { error: 'Job not found', httpStatus: 404 };
         if (row.status === 'running') return { error: 'Job is still running', httpStatus: 409 };
-        stmtClaim.run(jobId);
-        return { success: true };
+        // Compare-and-swap: `claimed` tells the caller whether THIS call
+        // collected the job, so two observers (a live tab and another tab's
+        // recovery poller) can tell which one owns the answer.
+        const info = stmtClaim.run(jobId);
+        return { success: true, claimed: info.changes > 0 };
     }
 
     // Abort if running (the run loop finalizes status to 'aborted'); delete
@@ -1657,6 +1734,7 @@ function createModelJobs(opts = {}) {
         journalPath,
         close: () => {
             closed = true;
+            for (const runner of activeBatchRunners.values()) wakeRunner(runner);
             activeBatchRunners.clear();
             clearInterval(cleanupTimer);
             db.close();

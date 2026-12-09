@@ -2524,6 +2524,7 @@ export const languageChineseTraditional = {
     "showRequestStatus": "顯示請求狀態",
     "requestStatus": {
         "connecting": "連線中…",
+        "waiting": "等待中…",
         "thinking": "思考中…",
         "responding": "回應中…",
         "retrying": "重試中…",
@@ -2541,6 +2542,13 @@ export const languageChineseTraditional = {
         "thinkingTokensLabel": "思考",
         "tokensPerSec": "Token／秒",
         "cacheHit": "快取命中 · {n} Token",
+        "batchSubmitting": "批次提交中…",
+        "batchSubmitted": "批次已提交",
+        "batchRunning": "批次執行中",
+        "batchCancelRequested": "已要求取消批次",
+        "batchSucceeded": "批次已完成",
+        "batchFailed": "批次失敗",
+        "batchCanceled": "批次已取消",
     },
 
     "deactivateCharacterLostChats": (name: string, count: number, list: string) =>
@@ -2564,7 +2572,7 @@ export const languageChineseTraditional = {
     "showStatisticsDesc": "以表格顯示累計的使用統計。",
     "exportSettingsReport": "匯出用於回報問題的設定",
     "exportSettingsReportDesc": "下載移除 API 金鑰、角色等個人資訊後的設定，並複製到剪貼簿。",
-    "banCharactersetDesc": "回覆中出現所選文字系統時自動重新生成。",
+    "banCharactersetDesc": "回覆中出現所選文字系統時自動重新生成。批次作業的結果可能需要數分鐘，因此不會自動重新生成；若需要此重試行為，請使用非批次請求。",
     "inlayCompressAllDesc": "重新壓縮所有已儲存的內嵌圖片以減少儲存空間。",
     "advTabPrompt": "提示詞·生成",
     "advTabRequest": "請求·模型",

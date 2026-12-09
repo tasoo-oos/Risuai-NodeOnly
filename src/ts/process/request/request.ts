@@ -49,7 +49,7 @@ import {
     startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, clearStatus,
     type RequestKind,
 } from "src/ts/status/requestStatus";
-import type { ProviderBatchJob, ProviderRequestJob } from './providerJob';
+import type { ProviderBatchJob, ProviderJobResult, ProviderRequestJob } from './providerJob';
 import { decorateJob, resolveRequestJob } from './providerJob';
 import { DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS, anthropicBatchBaseUrl, anthropicBatchSubmitBody, previewAnthropicBatchRequest, submitAnthropicBatchJob } from './anthropicBatchJob';
 import { createBatchRequestLogger, emitBatchRequestLog, type BatchRequestLog } from './batchRequestLog';
@@ -179,15 +179,17 @@ function mapProviderJobResult(
         wait: async (options) => {
             const result = await job.wait({ ...options, deferSuccessStatus: true })
             if (result.type !== 'success') return result
+            let mapped: ProviderJobResult
             try {
-                const mapped = { type: 'success' as const, result: await mapSuccess(result.result) }
-                job.finishMappedResult?.(mapped)
-                return mapped
+                mapped = { type: 'success' as const, result: await mapSuccess(result.result) }
             } catch (e) {
-                const mapped = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
-                job.finishMappedResult?.(mapped)
-                return mapped
+                mapped = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
             }
+            // A Stop that lands while the after-replacers run wins: the send
+            // pipeline discards the answer, so the toast must end canceled.
+            if (options?.signal?.aborted) mapped = { type: 'canceled', result: 'Aborted' }
+            job.finishMappedResult?.(mapped)
+            return mapped
         },
     })
 }
@@ -838,12 +840,23 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
     // A batch submit can take longer than STOP_GRACE_MS (Vertex: OAuth +
     // upload + job create). Mark the chat as batch-waiting for the duration so
     // Stop does not force-release a send whose server job is still being
-    // created. The waiting send re-marks it for the poll phase.
+    // created. The waiting send re-marks it for the poll phase. The mark also
+    // covers the cancel of a job whose Stop landed during submit: the chat
+    // must stay guarded until that cancel has been sent.
     const submitChatKey = options.chatId ? chatGenKey(options.chatId) : undefined
     if (submitChatKey) markBatchWait(submitChatKey, true)
     let submission: Awaited<ReturnType<PresetBatchJobResponseOptions['submit']>>
     try {
         submission = await options.submit()
+        if (submission.ok === true && abortSignal?.aborted) {
+            try {
+                await submission.job.cancel()
+            } catch (e) {
+                // wait() still retries cancellation; a failed cancel must not drop
+                // the accepted job (and its result log row) on the floor.
+                console.error('[ModelPreset] batch cancel failed', e)
+            }
+        }
     } finally {
         if (submitChatKey) markBatchWait(submitChatKey, false)
     }
@@ -878,15 +891,6 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
             // could start a second billed batch, and a server job left running
             // makes the resend hit the per-chat guard anyway.
             noRetry: true,
-        }
-    }
-    if (abortSignal?.aborted) {
-        try {
-            await submission.job.cancel()
-        } catch (e) {
-            // wait() still retries cancellation; a failed cancel must not drop
-            // the accepted job (and its result log row) on the floor.
-            console.error('[ModelPreset] batch cancel failed', e)
         }
     }
     if (status?.report) {
@@ -966,6 +970,8 @@ async function submitAnthropicBatchOnServer(args: {
     preset: ModelPreset
     arg: RequestDataArgumentExtended
     onRequestLog?: (entry: BatchRequestLog) => void
+    /** Runs before the submit row is emitted, so the row carries the job route. */
+    onServerBatchUsed?: () => void
 }): Promise<{ outcome: PresetBatchSubmitOutcome, logContext: { url: string, headers: Record<string, string>, body: string } }> {
     const customId = uuidv4()
     const batchUrl = anthropicBatchBaseUrl(args.prepared.url)
@@ -1007,6 +1013,7 @@ async function submitAnthropicBatchOnServer(args: {
             }),
         }
     }
+    if (!('unavailable' in outcome)) args.onServerBatchUsed?.()
     emitServerBatchSubmitLog(outcome, args.onRequestLog, logContext)
     return { outcome, logContext }
 }
@@ -1021,6 +1028,8 @@ async function submitVertexBatchOnServer(args: {
     preset: ModelPreset
     arg: RequestDataArgumentExtended
     onRequestLog?: (entry: BatchRequestLog) => void
+    /** Runs before the submit row is emitted, so the row carries the job route. */
+    onServerBatchUsed?: () => void
 }): Promise<PresetBatchSubmitOutcome | null> {
     if (!isServiceAccountJson(args.credential?.apiKey)) return null
     const customId = uuidv4()
@@ -1065,6 +1074,7 @@ async function submitVertexBatchOnServer(args: {
             }),
         }
     }
+    if (!('unavailable' in outcome)) args.onServerBatchUsed?.()
     emitServerBatchSubmitLog(outcome, args.onRequestLog, {
         url: args.target.endpoint.jobsUrl,
         headers: preview.headers,
@@ -1105,8 +1115,8 @@ async function createAnthropicPresetBatchJob(
                     preset,
                     arg,
                     onRequestLog,
+                    onServerBatchUsed,
                 })
-                if (!('unavailable' in outcome)) onServerBatchUsed?.()
                 return outcome
             }
             const submitted = await submitAnthropicBatchJob({
@@ -1223,12 +1233,12 @@ async function createVertexPresetBatchJob(
                     preset,
                     arg,
                     onRequestLog,
+                    onServerBatchUsed,
                 })
                 // The browser path remains the fallback when the preset's
                 // credential is not a raw service-account JSON (or the server
                 // lacks the endpoint): a restartable server job could not mint
                 // a fresh token, but the browser can still run this batch.
-                if (outcome && !('unavailable' in outcome)) onServerBatchUsed?.()
                 if (outcome) return outcome
             }
             const submitted = await submitVertexGeminiBatchJob({

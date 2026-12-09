@@ -6,6 +6,8 @@ import type {
     RegistryFieldSchema,
     ResolvedModelProfileSnapshot,
 } from './types'
+import { withoutAnthropicBatchServiceTier } from './registry/anthropicBatchTier'
+import { withoutVertexBatchSchema } from './registry/vertexBatchTier'
 
 /**
  * Custom (user) model profiles (custom-profiles plan §5).
@@ -225,6 +227,16 @@ export function buildFragmentFromSnapshot(
     displayName: string,
     now: number,
 ): ProfileFragment {
+    // The "Batch" tier options (and Vertex's output URI field) are injected only
+    // for the official first-party providers. A re-imported fragment always
+    // lands under a `custom::` provider id, which is never batch-eligible, so
+    // keeping them would let the user pick Batch and send the batch marker to
+    // the online endpoint instead.
+    const { schema, uiSchema } = withoutVertexBatchSchema(
+        withoutAnthropicBatchServiceTier(snapshot.schema, snapshot.adapterKind),
+        snapshot.uiSchema,
+        snapshot.adapterKind,
+    )
     const baseProvider: BaseProviderDefinition = {
         id: snapshot.providerBaseId,
         version: 1,
@@ -249,8 +261,8 @@ export function buildFragmentFromSnapshot(
         endpoint: snapshot.endpoint,
         auth: snapshot.auth,
         defaults: snapshot.defaults,
-        schema: snapshot.schema,
-        uiSchema: snapshot.uiSchema,
+        schema,
+        uiSchema,
         bodyTemplate: snapshot.bodyTemplate,
         headerTemplate: snapshot.headerTemplate,
         capabilities: snapshot.capabilities,

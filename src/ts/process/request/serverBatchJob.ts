@@ -2,12 +2,13 @@ import { parseAnthropicMessage, parseGeminiResponse, type AdapterChatResponse } 
 import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
 import { emitBatchRequestLog, type BatchRequestLog } from './batchRequestLog'
 import { authHeader } from './jobFetch'
-import type {
-    ProviderBatchJob,
-    ProviderBatchMessageResult,
-    ProviderJobResult,
-    ProviderJobStatus,
-    ProviderJobWaitOptions,
+import {
+    TransientOutage,
+    type ProviderBatchJob,
+    type ProviderBatchMessageResult,
+    type ProviderJobResult,
+    type ProviderJobStatus,
+    type ProviderJobWaitOptions,
 } from './providerJob'
 
 // Client half of a durable server-side batch job (model-jobs.cjs).
@@ -29,8 +30,16 @@ export const SERVER_BATCH_POLL_MS = 5_000
 // If the local server cannot be reached for this long, release the send
 // (silently for a cancellation) instead of holding the chat busy forever. The
 // durable job keeps running server-side and recovery collects the answer.
-const SERVER_BATCH_STATUS_LOST_MS = 10 * 60 * 1000
+// The window is measured in active time (TransientOutage), not wall-clock
+// time: a suspended tab (screen lock, backgrounded mobile browser) freezes the
+// loop, and on resume the first read usually fails because the network is
+// still coming back. Measuring from the last success would then give up on
+// that single failure, although the batch finished normally and recovery slots
+// the answer in seconds later. Slow failures still count in full, so the bound
+// stays about ten minutes even when every read hangs on a proxy timeout.
+export const SERVER_BATCH_STATUS_LOST_MS = 10 * 60 * 1000
 const SERVER_BATCH_MAX_RESULT_BYTES = 32 * 1024 * 1024
+const SERVER_BATCH_JOB_STATUSES: ReadonlySet<unknown> = new Set(['running', 'done', 'failed', 'aborted'])
 
 export interface ServerBatchSubmitLog {
     url: string
@@ -142,6 +151,11 @@ class ServerBatchReadError extends Error {
     }
 }
 
+function isTerminalStatus(status: ProviderJobStatus): boolean {
+    return status.state === 'succeeded' || status.state === 'failed'
+        || status.state === 'canceled' || status.state === 'expired'
+}
+
 function batchStatusFromRecord(job: ServerBatchJobRecord): ProviderJobStatus {
     switch (job.batchState) {
         case 'submitted':
@@ -202,7 +216,7 @@ export class ServerBatchJob implements ProviderBatchJob {
     }
 
     async cancel(): Promise<void> {
-        if (this.settled) return
+        if (this.settled || isTerminalStatus(this.status)) return
         this.cancelRequested = true
         this.setStatus({ state: 'cancel-requested', message: 'Cancel requested; waiting for the provider' })
         await this.requestCancel()
@@ -242,28 +256,32 @@ export class ServerBatchJob implements ProviderBatchJob {
     private async pollUntilDone(options: ProviderJobWaitOptions): Promise<ProviderBatchMessageResult> {
         const signal = options.signal ?? undefined
         const onStatus = options.onStatus
-        let lastStatusAt = Date.now()
-        let resultFailedSince: number | null = null
+        const statusFailures = new TransientOutage(SERVER_BATCH_STATUS_LOST_MS)
+        const resultFailures = new TransientOutage(SERVER_BATCH_STATUS_LOST_MS)
         if (signal?.aborted) {
             this.cancelRequested = true
             this.setStatus({ state: 'cancel-requested', message: 'Cancel requested; waiting for the provider' }, onStatus)
             void this.requestCancel()
         }
         const abortHandler = () => {
+            // A Stop that lands while a finished result is being claimed must
+            // not regress the terminal status or cancel a completed job.
+            if (isTerminalStatus(this.status)) return
             this.cancelRequested = true
+            this.setStatus({ state: 'cancel-requested', message: 'Cancel requested; waiting for the provider' }, onStatus)
             void this.requestCancel()
         }
         signal?.addEventListener('abort', abortHandler, { once: true })
         try {
             while (true) {
-                if (signal?.aborted) {
-                    this.cancelRequested = true
-                    if (!this.cancelSent) await this.requestCancel()
-                }
+                if (signal?.aborted) this.cancelRequested = true
+                // One delivery attempt per tick (also for a standalone
+                // cancel() whose request failed during a status outage).
+                if (this.cancelRequested && !this.cancelSent) await this.requestCancel()
                 let job: ServerBatchJobRecord
                 try {
                     job = await this.fetchJob()
-                    lastStatusAt = Date.now()
+                    statusFailures.reset()
                 } catch (error) {
                     if (error instanceof ServerBatchReadError && error.permanent) {
                         if (this.cancelRequested) {
@@ -280,7 +298,8 @@ export class ServerBatchJob implements ProviderBatchJob {
                     // A status blip must not lose the batch: the server owns it
                     // and recovery can still collect the answer, so keep polling.
                     console.warn('[ModelPreset] server batch status unavailable', errorText(error))
-                    if (Date.now() - lastStatusAt > SERVER_BATCH_STATUS_LOST_MS) {
+                    statusFailures.fail(Date.now())
+                    if (statusFailures.lost()) {
                         if (this.cancelRequested) {
                             this.setStatus({ state: 'canceled', message: 'Cancel requested; the server will finish it' }, onStatus)
                             return { type: 'canceled', result: 'Batch canceled' }
@@ -302,7 +321,6 @@ export class ServerBatchJob implements ProviderBatchJob {
                     const mapped = batchStatusFromRecord(job)
                     if (!this.cancelRequested) this.setStatus(mapped, onStatus)
                     else if (mapped.state === 'cancel-requested') this.setStatus(mapped, onStatus)
-                    if (this.cancelRequested && !this.cancelSent) await this.requestCancel()
                     await this.sleep(this.pollMs)
                     continue
                 }
@@ -313,7 +331,7 @@ export class ServerBatchJob implements ProviderBatchJob {
                     let text: string
                     try {
                         text = await this.fetchResult()
-                        resultFailedSince = null
+                        resultFailures.reset()
                     } catch (error) {
                         console.warn('[ModelPreset] server batch result unavailable', errorText(error))
                         if (this.cancelRequested) {
@@ -328,8 +346,8 @@ export class ServerBatchJob implements ProviderBatchJob {
                             await this.claim()
                             return { type: 'fail', result: error.message }
                         }
-                        if (resultFailedSince == null) resultFailedSince = Date.now()
-                        if (Date.now() - resultFailedSince > SERVER_BATCH_STATUS_LOST_MS) {
+                        resultFailures.fail(Date.now())
+                        if (resultFailures.lost()) {
                             const message = 'Batch result unavailable; it will be recovered when the server is reachable'
                             this.setStatus({ state: 'failed', message }, onStatus)
                             return { type: 'fail', result: message }
@@ -353,9 +371,23 @@ export class ServerBatchJob implements ProviderBatchJob {
                         await this.claim()
                         return { type: 'fail', result: errorText(error) }
                     }
+                    // Terminal before the claim, so the abort handler does not
+                    // regress the status while the claim is in flight.
                     this.setStatus({ state: 'succeeded', message: 'Batch completed' }, onStatus)
-                    this.emitResultLog(job, { success: true, aborted: false, responseBody: text, usage: response.usage })
                     await this.claim()
+                    if (signal?.aborted) {
+                        // Stop landed during the claim. Stop wins (the send
+                        // discards the answer), so also record the cancel: if
+                        // the claim request failed, the server then marks the
+                        // unclaimed row canceled and boot recovery does not
+                        // slot the stopped answer in later.
+                        this.cancelRequested = true
+                        await this.requestCancel()
+                        this.setStatus({ state: 'canceled', message: 'Batch canceled' }, onStatus)
+                        this.emitResultLog(job, { success: false, aborted: true, error: 'Batch canceled' })
+                        return { type: 'canceled', result: 'Batch canceled' }
+                    }
+                    this.emitResultLog(job, { success: true, aborted: false, responseBody: text, usage: response.usage })
                     return { type: 'success', response }
                 }
 
@@ -374,6 +406,14 @@ export class ServerBatchJob implements ProviderBatchJob {
                     return { type: 'canceled', result: 'Batch canceled' }
                 }
 
+                // A failure after Stop is still the cancellation the user asked
+                // for, as in every other terminal branch.
+                if (this.cancelRequested) {
+                    this.setStatus({ state: 'canceled', message: 'Batch canceled' }, onStatus)
+                    this.emitResultLog(job, { success: false, aborted: true, error: 'Batch canceled' })
+                    await this.claim()
+                    return { type: 'canceled', result: 'Batch canceled' }
+                }
                 const message = job.error || 'Batch job failed'
                 this.setStatus({ state: 'failed', message }, onStatus)
                 this.emitResultLog(job, { success: false, aborted: false, error: message })
@@ -397,7 +437,22 @@ export class ServerBatchJob implements ProviderBatchJob {
                 res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429,
             )
         }
-        return await res.json() as ServerBatchJobRecord
+        // A proxy/login page can answer 200 with something that is not a job
+        // row (`null`, `{"error":...}`, HTML): retry it like any status blip
+        // instead of crashing on it or failing a running batch.
+        let payload: unknown
+        try {
+            payload = await res.json()
+        } catch (error) {
+            throw new ServerBatchReadError(`Invalid batch status response: ${errorText(error)}`, false)
+        }
+        if (
+            payload === null || typeof payload !== 'object' || Array.isArray(payload)
+            || !SERVER_BATCH_JOB_STATUSES.has((payload as { status?: unknown }).status)
+        ) {
+            throw new ServerBatchReadError('Invalid batch status response', false)
+        }
+        return payload as ServerBatchJobRecord
     }
 
     private async fetchResult(): Promise<string> {
@@ -417,6 +472,11 @@ export class ServerBatchJob implements ProviderBatchJob {
         return text
     }
 
+    // Deliberately ignores the server's compare-and-swap result: even when
+    // another tab already collected the job, this live send still delivers
+    // its answer. A claim by a tab that never slotted it (a stale tab that
+    // did not know the chat) would otherwise lose the reply; a duplicate is
+    // the lesser failure, and the recovery hand-off grace makes it rare.
     private async claim(): Promise<void> {
         try {
             await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/claim`, {

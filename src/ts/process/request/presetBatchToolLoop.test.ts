@@ -4,7 +4,7 @@ import type { AdapterChatMessage, AdapterToolCall } from 'src/ts/preset/adapter/
 import type {
     ProviderBatchJob, ProviderBatchMessageResult, ProviderJobResult, ProviderJobStatus, ProviderRequestJob,
 } from './providerJob'
-import { createPresetBatchToolLoopJob } from './presetBatchToolLoop'
+import { combineSignals, createPresetBatchToolLoopJob } from './presetBatchToolLoop'
 
 interface FakeBatchJob extends ProviderBatchJob {
     canceled: number
@@ -393,5 +393,194 @@ describe('createPresetBatchToolLoopJob', () => {
         expect(result).toEqual({ type: 'fail', result: 'Anthropic batch failed' })
         expect(job.getStatus()).toEqual({ state: 'failed', message: 'Anthropic batch failed' })
         expect(prepareNext).not.toHaveBeenCalled()
+    })
+
+    test('a follow-up failure seen after Stop is a cancellation, not a partial success', async () => {
+        const controller = new AbortController()
+        const first = makeJob('batch-1', async () => success('Rolling.', [diceCall]))
+        // The follow-up batch's status read dies with the abort: the provider
+        // job reports 'fail' while the caller's signal is already aborted.
+        const second = makeJob('batch-2', async () => {
+            controller.abort()
+            return { type: 'fail', result: 'status read aborted' }
+        })
+
+        const job = createPresetBatchToolLoopJob({
+            firstJob: first,
+            providerLabel: 'Anthropic',
+            initialMessages,
+            maxSteps: 8,
+            formatReasoning: () => '',
+            prepareNext: async () => ({ marker: 'prepared' }),
+            submitNext: async () => ({ ok: true as const, job: second }),
+            executeTool: async () => ({ text: '4' }),
+        })
+        const result = await job.wait({ signal: controller.signal })
+
+        expect(result).toEqual({ type: 'canceled', result: 'status read aborted' })
+        expect(job.getStatus()).toEqual({ state: 'canceled', message: 'status read aborted' })
+    })
+
+    test('a follow-up wait that throws after Stop is a cancellation, not a partial success', async () => {
+        const controller = new AbortController()
+        const first = makeJob('batch-1', async () => success('Rolling.', [diceCall]))
+        const second = makeJob('batch-2', async () => {
+            controller.abort()
+            throw new DOMException('The operation was aborted.', 'AbortError')
+        })
+
+        const job = createPresetBatchToolLoopJob({
+            firstJob: first,
+            providerLabel: 'Anthropic',
+            initialMessages,
+            maxSteps: 8,
+            formatReasoning: () => '',
+            prepareNext: async () => ({ marker: 'prepared' }),
+            submitNext: async () => ({ ok: true as const, job: second }),
+            executeTool: async () => ({ text: '4' }),
+        })
+        const result = await job.wait({ signal: controller.signal })
+
+        expect(result).toEqual({ type: 'canceled', result: 'The operation was aborted.' })
+    })
+
+    test('a follow-up failure after tools ran (no abort) keeps the partial text as success', async () => {
+        const first = makeJob('batch-1', async () => success('Rolling.', [diceCall]))
+        const second = makeJob('batch-2', async () => ({ type: 'fail', result: 'batch expired' }))
+        const executeTool = vi.fn(async () => ({ text: '4' }))
+
+        const job = createPresetBatchToolLoopJob({
+            firstJob: first,
+            providerLabel: 'Anthropic',
+            initialMessages,
+            maxSteps: 8,
+            formatReasoning: () => '',
+            prepareNext: async () => ({ marker: 'prepared' }),
+            submitNext: async () => ({ ok: true as const, job: second }),
+            executeTool,
+        })
+        const result = await job.wait()
+
+        // The tool already ran: the answer must not be retried (it would re-run
+        // the tool), so the partial text is returned with a marker.
+        expect(executeTool).toHaveBeenCalledTimes(1)
+        expect(result).toEqual({
+            type: 'success',
+            result: 'Rolling.\n\n[ModelPreset: follow-up request failed after tool execution]',
+        })
+    })
+
+    test('a throwing tool ends the loop with partial text and submits no follow-up', async () => {
+        const first = makeJob('batch-1', async () => success('Rolling.', [diceCall]))
+        const submitNext = vi.fn()
+        const prepareNext = vi.fn()
+
+        const job = createPresetBatchToolLoopJob({
+            firstJob: first,
+            providerLabel: 'Anthropic',
+            initialMessages,
+            maxSteps: 8,
+            formatReasoning: () => '',
+            prepareNext,
+            submitNext,
+            executeTool: async () => { throw new Error('tool exploded') },
+        })
+        const result = await job.wait()
+
+        expect(result).toEqual({ type: 'success', result: 'Rolling.\n\n[ModelPreset: tool execution failed]' })
+        expect(prepareNext).not.toHaveBeenCalled()
+        expect(submitNext).not.toHaveBeenCalled()
+    })
+
+    test('hitting maxSteps with pending tool calls stops with a marker instead of another batch', async () => {
+        const first = makeJob('batch-1', async () => success('Rolling.', [diceCall]))
+        const second = makeJob('batch-2', async () => success('Again.', [diceCall]))
+        const submitNext = vi.fn(async () => ({ ok: true as const, job: second }))
+        const executeTool = vi.fn(async () => ({ text: '4' }))
+
+        const job = createPresetBatchToolLoopJob({
+            firstJob: first,
+            providerLabel: 'Anthropic',
+            initialMessages,
+            maxSteps: 1,
+            formatReasoning: () => '',
+            prepareNext: async () => ({ marker: 'prepared' }),
+            submitNext,
+            executeTool,
+        })
+        const result = await job.wait()
+
+        expect(submitNext).toHaveBeenCalledTimes(1)
+        expect(executeTool).toHaveBeenCalledTimes(1)
+        expect(result).toEqual({
+            type: 'success',
+            result: 'Rolling.\n\nAgain.\n\n[ModelPreset: maximum tool steps (1) reached]',
+        })
+        expect(job.getStatus()).toEqual({ state: 'succeeded' })
+    })
+})
+
+describe('combineSignals fallback (no AbortSignal.any)', () => {
+    test('removes its listeners on cleanup when nothing aborted', () => {
+        const any = AbortSignal.any
+        // Simulate an older browser without AbortSignal.any.
+        ;(AbortSignal as { any?: unknown }).any = undefined
+        try {
+            const caller = new AbortController()
+            const internal = new AbortController()
+            const callerRemove = vi.spyOn(caller.signal, 'removeEventListener')
+            const internalRemove = vi.spyOn(internal.signal, 'removeEventListener')
+            const { signal, cleanup } = combineSignals(caller.signal, internal.signal)
+            expect(signal).not.toBe(caller.signal)
+            cleanup()
+            expect(callerRemove).toHaveBeenCalledWith('abort', expect.any(Function))
+            expect(internalRemove).toHaveBeenCalledWith('abort', expect.any(Function))
+            // Detached: a later abort of the caller no longer reaches it.
+            caller.abort()
+            expect(signal.aborted).toBe(false)
+        } finally {
+            AbortSignal.any = any
+        }
+    })
+
+    test('still forwards an abort from either side', () => {
+        const any = AbortSignal.any
+        // Simulate an older browser without AbortSignal.any.
+        ;(AbortSignal as { any?: unknown }).any = undefined
+        try {
+            const caller = new AbortController()
+            const internal = new AbortController()
+            const { signal } = combineSignals(caller.signal, internal.signal)
+            internal.abort('stop')
+            expect(signal.aborted).toBe(true)
+            expect(signal.reason).toBe('stop')
+        } finally {
+            AbortSignal.any = any
+        }
+    })
+
+    test('the loop job detaches from the caller signal once wait() settles', async () => {
+        const any = AbortSignal.any
+        // Simulate an older browser without AbortSignal.any.
+        ;(AbortSignal as { any?: unknown }).any = undefined
+        try {
+            const caller = new AbortController()
+            const remove = vi.spyOn(caller.signal, 'removeEventListener')
+            const job = createPresetBatchToolLoopJob({
+                firstJob: makeJob('batch-1', async () => success('done')),
+                providerLabel: 'Anthropic',
+                initialMessages,
+                maxSteps: 8,
+                formatReasoning: () => '',
+                prepareNext: vi.fn(),
+                submitNext: vi.fn(),
+                executeTool: vi.fn(),
+            })
+            const result = await job.wait({ signal: caller.signal })
+            expect(result).toEqual({ type: 'success', result: 'done' })
+            expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
+        } finally {
+            AbortSignal.any = any
+        }
     })
 })
