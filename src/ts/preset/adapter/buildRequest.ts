@@ -1,4 +1,4 @@
-import type { ResolvedModelProfileSnapshot } from '../types'
+import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
 import { appendQuery, applyAuth } from './auth'
 import { ModelPresetAdapterError } from './error'
 import type { AdapterPreparedRequest, AdapterRequestContext } from './types'
@@ -20,7 +20,9 @@ export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPrepare
         ...(snapshot.defaults ?? {}),
         ...(snapshot.bodyTemplate ?? {}),
     })
-    const headers: Record<string, string> = { ...(snapshot.headerTemplate ?? {}) }
+    // Headers never depend on the body, so they are built by the same helper
+    // the Vertex batch pre-check uses (see buildPresetHeaders).
+    const headers = buildPresetHeaders(ctx.preset)
     const queryAdditions: Array<[string, string]> = []
 
     const userValues = ctx.preset.userValues
@@ -35,12 +37,11 @@ export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPrepare
             case 'body':
                 setNested(body, field.mapsTo.path, effective)
                 break
-            case 'header':
-                headers[field.mapsTo.path] = String(effective)
-                break
             case 'query':
                 queryAdditions.push([field.mapsTo.path, String(effective)])
                 break
+            case 'header':
+                // Applied by buildPresetHeaders.
             case 'auth':
             case 'custom':
                 // 'auth' values flow through applyAuth via credential; 'custom' is adapter-specific.
@@ -51,16 +52,13 @@ export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPrepare
     if (ctx.preset.customBody) {
         Object.assign(body, structuredClone(ctx.preset.customBody))
     }
-    if (ctx.preset.customHeaders) {
-        Object.assign(headers, ctx.preset.customHeaders)
-    }
     // Freeform "additional parameters" textarea (legacy customModels syntax).
-    // Routes `header::` prefix to headers, everything else to body. Sits
-    // AFTER customBody so user-typed overrides have the final say, but
-    // BEFORE applyAuth so auth headers cannot be hijacked.
+    // Routes `header::` prefix to headers (buildPresetHeaders), everything else
+    // to body. Sits AFTER customBody so user-typed overrides have the final
+    // say, but BEFORE applyAuth so auth headers cannot be hijacked.
     const additionalText = ctx.preset.additionalParamsText
     if (typeof additionalText === 'string' && additionalText.trim().length > 0) {
-        applyAdditionalParamsText(body, headers, additionalText)
+        applyAdditionalParamsText(body, undefined, additionalText)
     }
 
     let url = baseUrl
@@ -75,6 +73,53 @@ export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPrepare
         body,
     }
     return applyAuth(prepared, snapshot.auth, ctx.credential)
+}
+
+/**
+ * The non-auth request headers `buildPreparedRequest` sends for this preset, in
+ * the same order: header template, header-mapped schema fields, customHeaders,
+ * then `header::` lines of additionalParamsText. No credential, endpoint or body
+ * work, so callers can inspect the headers before preparing a request.
+ *
+ * Header names are case-insensitive on the wire, so each layer replaces (or,
+ * for `{{none}}`, deletes) any earlier key of the same name regardless of case.
+ * Merging by exact key would leave two keys that fetch() joins into one
+ * comma-separated value ("batch, flex") while the server-side job transport
+ * keeps only the last one — the same preset would send different headers.
+ */
+export function buildPresetHeaders(preset: ModelPreset): Record<string, string> {
+    const snapshot = preset.profileSnapshot
+    const headers: Record<string, string> = {}
+    for (const [name, value] of Object.entries(snapshot.headerTemplate ?? {})) {
+        setHeader(headers, name, value)
+    }
+    const userValues = preset.userValues ?? {}
+    for (const field of snapshot.schema ?? []) {
+        if (field?.mapsTo?.target !== 'header' || typeof field.mapsTo.path !== 'string') continue
+        const effective = pickEffective(userValues, field.key, field.default)
+        if (effective === undefined || effective === '') continue
+        setHeader(headers, field.mapsTo.path, String(effective))
+    }
+    for (const [name, value] of Object.entries(preset.customHeaders ?? {})) {
+        setHeader(headers, name, value)
+    }
+    const additionalText = preset.additionalParamsText
+    if (typeof additionalText === 'string' && additionalText.trim().length > 0) {
+        applyAdditionalParamsText(undefined, headers, additionalText)
+    }
+    return headers
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+    const normalized = name.toLowerCase()
+    for (const existing of Object.keys(headers)) {
+        if (existing.toLowerCase() === normalized) delete headers[existing]
+    }
+}
+
+function setHeader(headers: Record<string, string>, name: string, value: string): void {
+    deleteHeader(headers, name)
+    headers[name] = value
 }
 
 function resolveEndpointUrl(
@@ -220,9 +265,11 @@ function setNested(obj: Record<string, unknown>, path: string, value: unknown): 
 //   key={{none}}        — delete body[key] (or headers if header:: prefix)
 // Implemented inline (not via shared.ts import) to avoid pulling
 // getDatabase into the adapter, which causes a Vite SSR cycle.
+// Body and header entries are independent, so either side can be applied alone
+// (pass undefined to skip it); buildPresetHeaders applies only the headers.
 function applyAdditionalParamsText(
-    body: Record<string, unknown>,
-    headers: Record<string, string>,
+    body: Record<string, unknown> | undefined,
+    headers: Record<string, string> | undefined,
     text: string,
 ): void {
     for (const raw of text.split('\n')) {
@@ -234,13 +281,15 @@ function applyAdditionalParamsText(
         const value = line.slice(eqIdx + 1)
         if (key.length === 0) continue
 
-        if (value === '{{none}}') {
-            if (key.startsWith('header::')) delete headers[key.slice(8)]
-            else delete body[key]
+        if (key.startsWith('header::')) {
+            if (!headers) continue
+            if (value === '{{none}}') deleteHeader(headers, key.slice(8))
+            else setHeader(headers, key.slice(8), value)
             continue
         }
-        if (key.startsWith('header::')) {
-            headers[key.slice(8)] = value
+        if (!body) continue
+        if (value === '{{none}}') {
+            delete body[key]
             continue
         }
         if (value.startsWith('json::')) {

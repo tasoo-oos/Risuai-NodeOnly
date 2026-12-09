@@ -2,7 +2,12 @@ import { describe, expect, test } from 'vitest'
 import { loadBundledRegistry } from '../registry/loader'
 import { resolveSnapshot } from '../registry/snapshot'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
-import { parseAnthropicStreamDelta, sendAnthropicChatRequest, streamAnthropicChatRequest } from './anthropicMessages'
+import {
+    parseAnthropicStreamDelta,
+    prepareAnthropicChatRequest,
+    sendAnthropicChatRequest,
+    streamAnthropicChatRequest,
+} from './anthropicMessages'
 import { ModelPresetAdapterError } from './error'
 import type { AdapterChatMessage } from './types'
 
@@ -341,7 +346,7 @@ describe('sendAnthropicChatRequest (non-stream)', () => {
         expect(Array.isArray(calls[0].body.system)).toBe(true)
     })
 
-    test('anthropicCache1h also opts into the extended-TTL beta header', async () => {
+    test('anthropicCacheTtl 1h also opts into the extended-TTL beta header', async () => {
         const { fetchImpl, calls } = captureFetch(
             jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
         )
@@ -350,7 +355,7 @@ describe('sendAnthropicChatRequest (non-stream)', () => {
             {
                 messages: [{ role: 'user', content: 'hi', cachePoint: true }],
                 fetchImpl,
-                anthropicCache1h: true,
+                anthropicCacheTtl: '1h',
             },
             { apiKey: 'k' },
         )
@@ -369,7 +374,7 @@ describe('sendAnthropicChatRequest (non-stream)', () => {
         expect(calls[0].headers['anthropic-beta']).toBeUndefined()
     })
 
-    test('anthropicCache1h upgrades the breakpoint TTL to 1h', async () => {
+    test('anthropicCacheTtl 1h upgrades the breakpoint TTL to 1h', async () => {
         const { fetchImpl, calls } = captureFetch(
             jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
         )
@@ -378,12 +383,55 @@ describe('sendAnthropicChatRequest (non-stream)', () => {
             {
                 messages: [{ role: 'user', content: 'turn 1', cachePoint: true }],
                 fetchImpl,
-                anthropicCache1h: true,
+                anthropicCacheTtl: '1h',
             },
             { apiKey: 'k' },
         )
         expect(calls[0].body.messages[0].content[0].cache_control)
             .toEqual({ type: 'ephemeral', ttl: '1h' })
+    })
+
+    test("anthropicCacheTtl '5m' (and unset) sends a bare ephemeral breakpoint", async () => {
+        for (const anthropicCacheTtl of [undefined, '5m'] as const) {
+            const { fetchImpl, calls } = captureFetch(
+                jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+            )
+            await sendAnthropicChatRequest(
+                makePreset(),
+                {
+                    messages: [{ role: 'user', content: 'turn 1', cachePoint: true }],
+                    fetchImpl,
+                    anthropicCacheTtl,
+                },
+                { apiKey: 'k' },
+            )
+            expect(calls[0].body.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' })
+            expect(calls[0].headers['anthropic-beta']).toBeUndefined()
+        }
+    })
+
+    test("anthropicCacheTtl 'off' sends no cache_control and no beta header", async () => {
+        const { fetchImpl, calls } = captureFetch(
+            jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+        )
+        await sendAnthropicChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'sys', cachePoint: true },
+                    { role: 'user', content: 'turn 1', cachePoint: true },
+                    { role: 'assistant', content: 'reply', cachePoint: true },
+                    { role: 'user', content: 'turn 2', cachePoint: true },
+                ],
+                fetchImpl,
+                anthropicCacheTtl: 'off',
+            },
+            { apiKey: 'k' },
+        )
+        expect(JSON.stringify(calls[0].body)).not.toContain('cache_control')
+        // System stays a plain string rather than a block carrying a breakpoint.
+        expect(calls[0].body.system).toBe('sys')
+        expect(calls[0].headers['anthropic-beta']).toBeUndefined()
     })
 
     test('annotating a providerEcho turn does not mutate the retained blocks', async () => {
@@ -948,5 +996,78 @@ describe('streaming usage across events', () => {
 
     test('returns null for a message_start without usage', () => {
         expect(parseAnthropicStreamDelta('message_start', { message: {} })).toBeNull()
+    })
+})
+
+describe('prepareAnthropicChatRequest (batch input)', () => {
+    function bundledAnthropicPreset(userValues: Record<string, unknown>): ModelPreset {
+        return {
+            id: 'preset-anthropic',
+            name: 'Claude',
+            profileSnapshot: resolveSnapshot(loadBundledRegistry(), 'anthropic:sonnet-46'),
+            userValues,
+            createdAt: 0,
+            updatedAt: 0,
+        }
+    }
+
+    test("keeps service_tier 'batch' and, with cache 'off', no breakpoint on any turn including tool turns", async () => {
+        const prepared = await prepareAnthropicChatRequest(
+            bundledAnthropicPreset({ service_tier: 'batch' }),
+            {
+                messages: [
+                    { role: 'system', content: 'sys', cachePoint: true },
+                    { role: 'user', content: 'find x', cachePoint: true },
+                    { role: 'assistant', content: 'searching', toolCalls: [{ id: 'tu1', name: 'search', arguments: '{"q":"x"}' }], cachePoint: true },
+                    { role: 'tool', content: 'result', toolCallId: 'tu1', cachePoint: true },
+                    { role: 'user', content: 'thanks', cachePoint: true },
+                ],
+                tools: [{ name: 'search', description: 'Search', parameters: { type: 'object', properties: {} } }],
+                anthropicCacheTtl: 'off',
+            },
+            { apiKey: 'k' },
+            false,
+        )
+        expect(prepared.body.service_tier).toBe('batch')
+        expect(JSON.stringify(prepared.body)).not.toContain('cache_control')
+        expect(prepared.body.system).toBe('sys')
+        expect(prepared.headers['anthropic-beta']).toBeUndefined()
+        expect(JSON.stringify(prepared.body.messages)).toContain('tool_result')
+    })
+
+    test("keeps cache breakpoints on tool turns for '1h'", async () => {
+        const prepared = await prepareAnthropicChatRequest(
+            bundledAnthropicPreset({ service_tier: 'batch' }),
+            {
+                messages: [
+                    { role: 'user', content: 'find x' },
+                    { role: 'assistant', content: 'searching', toolCalls: [{ id: 'tu1', name: 'search', arguments: '{}' }] },
+                    { role: 'tool', content: 'result', toolCallId: 'tu1', cachePoint: true },
+                ],
+                tools: [{ name: 'search', description: 'Search', parameters: { type: 'object', properties: {} } }],
+                anthropicCacheTtl: '1h',
+            },
+            { apiKey: 'k' },
+            false,
+        )
+        expect(prepared.body.service_tier).toBe('batch')
+        const messages = prepared.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>
+        const toolResult = messages.at(-1)!.content.find((block) => block.type === 'tool_result')
+        expect(toolResult?.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' })
+        expect(prepared.headers['anthropic-beta']).toBe('extended-cache-ttl-2025-04-11')
+    })
+
+    test("'1h' keeps a user beta header of any casing instead of adding a second key", async () => {
+        const preset = bundledAnthropicPreset({})
+        preset.customHeaders = { 'ANTHROPIC-BETA': 'user-beta' }
+        const prepared = await prepareAnthropicChatRequest(
+            preset,
+            { messages: [{ role: 'user', content: 'hi', cachePoint: true }], anthropicCacheTtl: '1h' },
+            { apiKey: 'k' },
+            false,
+        )
+        const betaKeys = Object.keys(prepared.headers).filter((name) => name.toLowerCase() === 'anthropic-beta')
+        expect(betaKeys).toEqual(['ANTHROPIC-BETA'])
+        expect(prepared.headers['ANTHROPIC-BETA']).toBe('user-beta')
     })
 })

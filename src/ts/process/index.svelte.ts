@@ -8,7 +8,7 @@ import { alertError, notifyError } from "../alert";
 import { parseChatML } from "../parser/chatML";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
 import { findCharacterbyId, getAuthorNoteDefaultText, getPersonaPrompt, getUserName, isLastCharPunctuation, trimUntilPunctuation, parseToggleSyntax, prebuiltAssetCommand } from "../util";
-import { requestChatData } from "./request/request";
+import { requestChatData, resolveRequestJob } from "./request/request";
 import { stableDiff } from "./stableDiff";
 import { processScript, processScriptFull, risuChatParser } from "./scripts";
 import { exampleMessage } from "./exampleMessages";
@@ -24,6 +24,7 @@ import { runImageEmbedding } from "./transformers";
 import { runLuaEditTrigger } from "./scriptings";
 import { getModelInfo, LLMFlags } from "../model/modellist";
 import { resolveChatModelBinding, resolveClassicModelId, resolvePresetMaxOutputTokens, presetSupportsVision } from "./request/modelPresetBinding";
+import type { ProviderJobResult } from "./request/providerJob";
 import { hypaMemoryV3 } from "./memory/hypav3";
 import { getActiveHypaV3Preset } from "./memory/memoryPresets"
 import { resolveModelPresetContextBudget } from "./request/contextBudget"
@@ -32,7 +33,7 @@ import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetLis
 import { forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
 import { getSendTarget, saveSendTargetIfHidden } from "./sendTarget";
 import { pluginV2 } from "../plugins/plugins.svelte";
-import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
+import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, markBatchWait, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
 import { writeContinuedMessage } from "./continueMessage";
 
@@ -115,6 +116,20 @@ function promptCbsSources(char:character, chat:Chat):string[] {
         char.prebuiltAssetCommand ? prebuiltAssetCommand : '',
         getPersonaPrompt(), getModuleLorebooks(), getModuleTriggers(),
     ])]
+}
+
+// Waits out an auxiliary request's provider job (a batch preset bound to the
+// emotion slot) inside a send. Like the main batch wait, Stop only asks the
+// provider to cancel, so the chat's guard is kept until the job settles
+// instead of being force-released after STOP_GRACE_MS.
+async function resolveSendAuxJob(rq: Awaited<ReturnType<typeof requestChatData>>, genKey: string, signal: AbortSignal) {
+    if (rq.type !== 'job') return rq
+    markBatchWait(genKey, true)
+    try {
+        return await resolveRequestJob(rq, signal)
+    } finally {
+        markBatchWait(genKey, false)
+    }
 }
 
 export async function sendChat(chatProcessIndex = -1, arg:Parameters<typeof runSendChat>[1] = {}):Promise<boolean> {
@@ -1598,7 +1613,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         return false
     }
 
-    const req = await requestChatData({
+    let req = await requestChatData({
         formated: formated,
         biasString: biases,
         currentChar: currentChar,
@@ -1632,7 +1647,65 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     let result = ''
     let emoChanged = false
     let resendChat = false
-    
+    // A provider job (a batch) is waited out here, then handled as the
+    // whole-text 'success' result it stands for, so it gets the same
+    // editoutput scripts, incomplete-response trim, continue handling, inlay
+    // pass, output trigger, plugin chat-output listeners and TTS. The chat is
+    // read only after the wait, which can last hours.
+    if(req.type === 'job'){
+        // A 'job' response is always an already-submitted (billed) provider
+        // job, so it must never be auto-resent. Drop the resumable-send
+        // tombstone now, not after the (hours-long) wait: a browser-side
+        // batch has no server job row, so another tab's discovery would
+        // otherwise flag this chat resumable and resend it. A server batch
+        // is recovered from its own job row instead.
+        if (realChatId) clearPendingSend(realChatId)
+        DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = true
+        DBState.db.characters[selectedChar].reloadKeys += 1
+
+        let jobResult: ProviderJobResult
+        // Stop on a batch job only aborts the signal: the provider still has
+        // to confirm the cancellation (seconds to minutes). Keep the chat's
+        // guard until that confirmation instead of force-releasing it after
+        // STOP_GRACE_MS.
+        markBatchWait(genKey, true)
+        try {
+            jobResult = await req.job.wait({
+                signal: abortSignal,
+            })
+        } catch (e) {
+            jobResult = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
+        } finally {
+            markBatchWait(genKey, false)
+            const target = DBState.db.characters[selectedChar]
+            if(target?.chats?.[selectedChat]){
+                target.chats[selectedChat].isStreaming = false
+                target.reloadKeys += 1
+            }
+        }
+
+        if(jobResult.type === 'canceled'){
+            // Best-effort repeat of the entry clear (fire-and-forget).
+            if (realChatId) clearPendingSend(realChatId)
+            return false
+        }
+        if(jobResult.type === 'fail'){
+            if (realChatId) clearPendingSend(realChatId)
+            if(abortSignal.aborted){
+                return false
+            }
+            throwError(jobResult.result)
+            return false
+        }
+        req = {
+            type: 'success',
+            result: jobResult.result,
+            special: req.special,
+            model: req.model,
+            modelLabel: req.modelLabel,
+        }
+    }
+
     if(abortSignal.aborted === true){
         if (realChatId) clearPendingSend(realChatId)
         return false
@@ -1964,13 +2037,15 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // Stop can land while the output triggers above were still running.
     if(igp && !abortSignal.aborted){
         const igpFormated = parseChatML(igp)
-        const rq = await requestChatData({
+        // A batch preset on the emotion slot returns a job: wait it out
+        // (Stop cancels it) and append only a text answer.
+        const rq = await resolveSendAuxJob(await requestChatData({
             formated: igpFormated,
             bias: {}
-        },'emotion', abortSignal)
+        },'emotion', abortSignal), genKey, abortSignal)
 
-        if(!abortSignal.aborted){
-            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+        if(!abortSignal.aborted && rq.type === 'success'){
+            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq.result
         }
     }
 
@@ -2189,12 +2264,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 },
             ]
 
-            const rq = await requestChatData({
+            let rq = await requestChatData({
                 formated: promptbody,
                 bias: emobias,
                 currentChar: currentChar,
                 maxTokens: 30,
             }, 'emotion', abortSignal)
+            rq = await resolveSendAuxJob(rq, genKey, abortSignal)
 
             if(rq.type === 'fail'){
                 if (realChatId) clearPendingSend(realChatId)
@@ -2204,6 +2280,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 throwError(rq.result)
                 return true
             }
+            let emotionResult = ''
             if(rq.type === 'streaming' || rq.type === 'multiline'){
                 if (realChatId) clearPendingSend(realChatId)
                 if(abortSignal.aborted){
@@ -2213,11 +2290,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 return true
             }
             else{
+                if(rq.type === 'success'){
+                    emotionResult = rq.result
+                }
                 emotionList = currentEmotion.map((a) => {
                     return a[0]
                 })
                 try {
-                    const emotion:string = rq.result.replace(/ |\n/g,'').trim().toLocaleLowerCase()
+                    const emotion:string = emotionResult.replace(/ |\n/g,'').trim().toLocaleLowerCase()
                     let emotionSelected = false
                     for(const emo of currentEmotion){
                         if(emo[0] === emotion){

@@ -2,6 +2,8 @@ import type { ApiKeyPoolEntry, ModelPreset, ModelPresetMigrationSummary, Registr
 import type { PromptPresetFolder } from '../storage/database.svelte'
 import { resolveSnapshot } from './registry/snapshot'
 import { loadBundledRegistry, getBundledRegistryId } from './registry/loader'
+import { withAnthropicBatchServiceTier } from './registry/anthropicBatchTier'
+import { withVertexBatchSchema, withVertexBatchUiSchema } from './registry/vertexBatchTier'
 
 export interface ModelPresetDefaultsTarget {
     modelPresets?: ModelPreset[]
@@ -173,6 +175,41 @@ function healDegenerateSnapshots(data: ModelPresetDefaultsTarget): void {
     }
 }
 
+// Batch tiers are injected into the schema at snapshot-resolution time, but a
+// preset created before the feature keeps its healthy stored snapshot forever:
+// the editor renders profileSnapshot.schema/uiSchema directly, so the Batch
+// option and Batch Output URI field never appear. Re-apply the same idempotent
+// helpers at the load boundary. Additive only — userValues, custom headers,
+// sourceProfile and updatedAt are untouched. Running after heal covers both
+// pre-existing and freshly-healed snapshots.
+function upgradeBatchTierSnapshots(presets: ModelPreset[]): void {
+    for (let i = 0; i < presets.length; i++) {
+        const preset = presets[i]
+        const snapshot = preset?.profileSnapshot
+        if (!snapshot || typeof snapshot !== 'object') continue
+        if (typeof snapshot.adapterKind !== 'string' || typeof snapshot.providerBaseId !== 'string') continue
+        if (!Array.isArray(snapshot.schema) || !snapshot.uiSchema) continue
+        const schema = withVertexBatchSchema(
+            withAnthropicBatchServiceTier(snapshot.schema, snapshot.adapterKind, snapshot.providerBaseId),
+            snapshot.adapterKind,
+            snapshot.providerBaseId,
+        )
+        const uiSchema = withVertexBatchUiSchema(
+            snapshot.uiSchema,
+            schema,
+            snapshot.adapterKind,
+            snapshot.providerBaseId,
+        )
+        if (schema === snapshot.schema && uiSchema === snapshot.uiSchema) continue
+        // Replace rather than mutate: a restored/frozen snapshot must not throw,
+        // and an unchanged snapshot keeps its object identity on every load.
+        presets[i] = {
+            ...preset,
+            profileSnapshot: { ...snapshot, schema, uiSchema },
+        }
+    }
+}
+
 export function applyModelPresetDefaults(data: ModelPresetDefaultsTarget): void {
     if (!Array.isArray(data.modelPresets)) {
         data.modelPresets = []
@@ -192,4 +229,5 @@ export function applyModelPresetDefaults(data: ModelPresetDefaultsTarget): void 
     // After the registry cache is normalized above, repair any preset whose
     // snapshot froze degenerate (empty fields) against the now-current registry.
     healDegenerateSnapshots(data)
+    upgradeBatchTierSnapshots(data.modelPresets)
 }

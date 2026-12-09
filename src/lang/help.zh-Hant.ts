@@ -369,9 +369,9 @@ export const helpZhHant = {
         "antiServerOverload":
             "API 伺服器回報過載（例如 429 或 503）時，自動增加重試間隔。有助於減輕不穩定供應商的負載",
         "claude1HourCaching":
-            "使用 Claude 的 1 小時提示詞快取 TTL，而不是預設的 5 分鐘。重複上下文可進一步降低成本，但 1 小時快取的計價方式不同",
+            "使用 Claude 的 1 小時提示詞快取 TTL，而不是預設的 5 分鐘。重複上下文可進一步降低成本，但 1 小時快取的計價方式不同。僅適用於既有/classic Claude 請求；模型預設集使用其自身的快取模式設定",
         "claudeBatching":
-            "使用 Claude Batch API 批次處理請求。成本較低，但不會立即收到回應，可能需要數分鐘到數小時；較適合背景工作",
+            "僅對既有/classic Claude 請求使用 Claude Batch API。ModelPreset Anthropic 批次請改用預設集中的 service_tier=batch 值。成本較低，但回應可能延遲數分鐘到數小時。不會套用至預設請求",
         "rememberToolUsage":
             "將工具使用結果保留在對話中，讓之後的回應可以參照。關閉時，工具結果只會當作一次性資料",
         "bookmark":

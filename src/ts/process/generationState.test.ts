@@ -10,6 +10,7 @@ import {
     generationStates,
     isAnyGenerating,
     isChatGenerating,
+    markBatchWait,
     registerAbort,
     setGenerationStage,
     startGeneration,
@@ -296,6 +297,30 @@ describe('stopGeneration (#85)', () => {
         vi.advanceTimersByTime(1000)
         expect(isChatGenerating('c1')).toBe(true)
         expect(released).not.toHaveBeenCalled()
+    })
+
+    it('keeps a live batch cancel request instead of force-releasing it after 8 s', () => {
+        const ctl = new AbortController()
+        registerAbort('c1', ctl)
+        startGeneration('c1', 'g1')
+        markBatchWait('c1', true)
+        const released = vi.fn()
+        stopGeneration('c1', { graceMs: 8000, onForceReleased: released })
+        expect(ctl.signal.aborted).toBe(true)
+        vi.advanceTimersByTime(8000)
+        // The provider still has to confirm the cancel; the batch wait ends
+        // the entry itself, so no warning and no early release.
+        expect(isChatGenerating('c1')).toBe(true)
+        expect(get(doingChat)).toBe(true)
+        expect(released).not.toHaveBeenCalled()
+        markBatchWait('c1', false)
+        endGeneration('c1', { generationId: 'g1' })
+        expect(isChatGenerating('c1')).toBe(false)
+    })
+
+    it('markBatchWait is a no-op when the generation already ended', () => {
+        markBatchWait('c1', true)
+        expect(get(generationStates).has('c1')).toBe(false)
     })
 
     it('a force-released send waking up later cannot end the next send', () => {
