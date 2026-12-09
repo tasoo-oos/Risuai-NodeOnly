@@ -41,15 +41,15 @@ import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter
 // rendering without transport changes — but rebuilding the live write loop
 // (index.svelte.ts) out-of-band is deliberately out of scope here.
 //
-// Recovered text is the RAW model output (reasoning-prefixed exactly like a
-// live run would have saved). Live-generation extras — editoutput scripts,
-// triggers, emotion detection, translate, TTS, auto-continue — are not
-// replayed: they are live-pipeline behavior, and re-running them out of band
-// could fire side effects on a chat the user is not even looking at. The
-// requestChatData post-processing of a whole result is the exception: the
-// escapeOutput escape and the plugin afterRequest replacers are pure text
-// transforms the live run applies before the text reaches the chat, so a
-// recovered response gets them too (applyLivePostProcess).
+// Recovered text is the model output (reasoning-prefixed exactly like a live
+// run would have saved) after the requestChatData post-processing of a whole
+// result: the escapeOutput escape and the plugin afterRequest replacers are
+// pure text transforms, applied here (applyLivePostProcess). The rest of the
+// live output pipeline (editoutput scripts, output trigger, plugin chat-output
+// listeners, TTS, auto-continue) reads the selected chat's context, so it is
+// NOT run out of band here: the slotted message is marked
+// recoveredOutputPending and the chat screen runs that pipeline once the chat
+// is open (process/recoveredReply.ts).
 
 export interface ModelJobRecord {
     id: string
@@ -364,6 +364,7 @@ function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: str
         time: Date.now(),
         chatId: job.generationId ?? uuidv4(),
         generationInfo: recoveredGenerationInfo(job, usage),
+        recoveredOutputPending: true,
     }
     if (loc.char.chaId) message.saying = loc.char.chaId
     loc.chat.message.push(message)
@@ -515,6 +516,8 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     const message = loc.chat.message[index]
     if (!message || (message.data?.length ?? 0) >= text.length) return false
     message.data = text
+    // The live run died before its output pipeline; the chat screen runs it.
+    message.recoveredOutputPending = true
     bumpReload(loc)
     return true
 }
@@ -539,10 +542,20 @@ function hasInlineErrorOnly(loc: LocatedChat, index: number): boolean {
     return message?.role === 'char' && isInlineErrorOnly(message.data)
 }
 
-function replaceInlineError(loc: LocatedChat, index: number, data: string, job: ModelJobRecord): boolean {
+function replaceInlineError(
+    loc: LocatedChat,
+    index: number,
+    data: string,
+    job: ModelJobRecord,
+    // True when `data` is the recovered reply (not another error): the live
+    // send gave up before its output pipeline ran, so the chat screen runs it,
+    // as for an inserted or filled recovery.
+    isReply = false,
+): boolean {
     const message = loc.chat.message[index]
     if (!message || message.data === data) return false
     message.data = data
+    if (isReply) message.recoveredOutputPending = true
     // throwError's message carries no message-level chatId; stamp it like a
     // live push so a later continue (which restamps generationInfo) still
     // matches this job.
@@ -635,7 +648,7 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
             const before = loc.chat.message[existingIdx]?.data?.length ?? 0
             const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
             const textChanged = hasInlineErrorOnly(loc, existingIdx)
-                ? replaceInlineError(loc, existingIdx, result.text, job)
+                ? replaceInlineError(loc, existingIdx, result.text, job, true)
                 : fillPartialMessage(loc, existingIdx, result.text)
             mutated = metadataChanged || textChanged
             const after = loc.chat.message[existingIdx]?.data?.length ?? 0
