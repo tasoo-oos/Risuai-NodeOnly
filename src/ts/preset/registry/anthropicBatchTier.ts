@@ -38,3 +38,32 @@ export function withAnthropicBatchServiceTier(
     })
     return changed ? next : schema
 }
+
+/**
+ * Reverse of withAnthropicBatchServiceTier for a profile exported as a custom
+ * profile: custom providers are never batch-eligible, so a "Batch" choice there
+ * would send service_tier:'batch' to the online Messages endpoint. Applies to
+ * any anthropic-messages schema (the export's provider id is about to change).
+ */
+export function withoutAnthropicBatchServiceTier(
+    schema: RegistryFieldSchema[],
+    adapterKind: AdapterKind | string,
+): RegistryFieldSchema[] {
+    if (adapterKind !== 'anthropic-messages' || !Array.isArray(schema)) return schema
+    let changed = false
+    const next = schema.map((field) => {
+        if (field?.key !== SERVICE_TIER_KEY) return field
+        if (field.mapsTo?.target !== 'body' || field.mapsTo.path !== SERVICE_TIER_KEY) return field
+        const inEnum = Array.isArray(field.enum)
+            && field.enum.some((option) => option?.value === ANTHROPIC_BATCH_SERVICE_TIER)
+        if (!inEnum && field.default !== ANTHROPIC_BATCH_SERVICE_TIER) return field
+        changed = true
+        const stripped: RegistryFieldSchema = { ...field }
+        if (Array.isArray(field.enum)) {
+            stripped.enum = field.enum.filter((option) => option?.value !== ANTHROPIC_BATCH_SERVICE_TIER)
+        }
+        if (stripped.default === ANTHROPIC_BATCH_SERVICE_TIER) delete stripped.default
+        return stripped
+    })
+    return changed ? next : schema
+}
