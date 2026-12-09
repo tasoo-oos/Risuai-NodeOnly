@@ -5,7 +5,9 @@ import {
     type AdapterReasoningPart,
     type ToolLoopDeps,
 } from 'src/ts/preset/adapter'
-import type { ProviderBatchJob, ProviderJobResult, ProviderJobStatus, ProviderRequestJob } from './providerJob'
+import type {
+    ProviderBatchJob, ProviderBatchMessageResult, ProviderJobResult, ProviderJobStatus, ProviderRequestJob,
+} from './providerJob'
 import { decorateJob } from './providerJob'
 
 export interface PresetBatchToolLoopOptions<Prepared = unknown> {
@@ -21,20 +23,29 @@ export interface PresetBatchToolLoopOptions<Prepared = unknown> {
 }
 
 // AbortSignal.any is not available in every supported browser (Safari < 17.4).
-function combineSignals(caller: AbortSignal | null | undefined, internal: AbortSignal): AbortSignal {
-    if (!caller) return internal
-    if (typeof AbortSignal.any === 'function') return AbortSignal.any([caller, internal])
-    if (caller.aborted) return caller
-    if (internal.aborted) return internal
+// The fallback's listeners live on the caller's (long-lived) signal, so the
+// returned cleanup must run once the wait settles even when nothing aborted.
+export function combineSignals(
+    caller: AbortSignal | null | undefined,
+    internal: AbortSignal,
+): { signal: AbortSignal, cleanup: () => void } {
+    const noop = () => {}
+    if (!caller) return { signal: internal, cleanup: noop }
+    if (typeof AbortSignal.any === 'function') return { signal: AbortSignal.any([caller, internal]), cleanup: noop }
+    if (caller.aborted) return { signal: caller, cleanup: noop }
+    if (internal.aborted) return { signal: internal, cleanup: noop }
     const controller = new AbortController()
-    const onAbort = (event: Event) => {
-        controller.abort((event.target as AbortSignal).reason)
+    const cleanup = () => {
         caller.removeEventListener('abort', onAbort)
         internal.removeEventListener('abort', onAbort)
     }
+    const onAbort = (event: Event) => {
+        controller.abort((event.target as AbortSignal).reason)
+        cleanup()
+    }
     caller.addEventListener('abort', onAbort)
     internal.addEventListener('abort', onAbort)
-    return controller.signal
+    return { signal: controller.signal, cleanup }
 }
 
 // Batch jobs cannot run tools inside a batch, so each tool turn ends the
@@ -88,7 +99,7 @@ export function createPresetBatchToolLoopJob<Prepared>(
             }
         },
         wait: async (waitOptions = {}): Promise<ProviderJobResult> => {
-            const signal = combineSignals(waitOptions.signal, cancelController.signal)
+            const { signal, cleanup: cleanupSignal } = combineSignals(waitOptions.signal, cancelController.signal)
             waitSignal = signal
             let first = true
             let lastFailure: ProviderJobResult | undefined
@@ -154,11 +165,32 @@ export function createPresetBatchToolLoopJob<Prepared>(
                             waitOptions.onStatus?.(loopStatus())
                         }
                         first = false
-                        const response = await currentJob.waitForResponse({
-                            signal,
-                            onStatus: (status: ProviderJobStatus) => waitOptions.onStatus?.(status),
-                        })
+                        let response: ProviderBatchMessageResult
+                        try {
+                            response = await currentJob.waitForResponse({
+                                signal,
+                                onStatus: (status: ProviderJobStatus) => waitOptions.onStatus?.(status),
+                            })
+                        } catch (err) {
+                            // A wait torn down by Stop (e.g. an AbortError) is a
+                            // cancellation, not a follow-up failure that
+                            // runToolLoop would turn into a partial success.
+                            if (signal.aborted) {
+                                const message = err instanceof Error ? err.message : String(err)
+                                lastFailure = { type: 'canceled', result: message }
+                                throw new ToolLoopAbortError(message)
+                            }
+                            throw err
+                        }
                         if (response.type !== 'success') {
+                            if (response.type === 'fail' && signal.aborted) {
+                                // A provider failure seen after Stop (e.g. the
+                                // status read died with the abort) is a
+                                // cancellation: never let runToolLoop turn it
+                                // into a partial success after tools ran.
+                                lastFailure = { type: 'canceled', result: response.result }
+                                throw new ToolLoopAbortError(response.result ?? cancelMessage())
+                            }
                             lastFailure = response
                             if (response.type === 'canceled') {
                                 throw new ToolLoopAbortError(response.result ?? cancelMessage())
@@ -201,6 +233,7 @@ export function createPresetBatchToolLoopJob<Prepared>(
                 throw err
             } finally {
                 betweenTurns = false
+                cleanupSignal()
             }
         },
     })
