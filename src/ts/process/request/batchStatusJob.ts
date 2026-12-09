@@ -57,6 +57,18 @@ function publishBatchStatus(genId: string, status: ProviderJobStatus): void {
     }
 }
 
+function isTerminalState(status: ProviderJobStatus): boolean {
+    return status.state === 'succeeded' || status.state === 'failed'
+        || status.state === 'expired' || status.state === 'canceled'
+}
+
+// Only cancel-requested is worth publishing after a cancel call: a pre-cancel
+// state would regress the badge, and a terminal state must wait for wait()'s
+// actual outcome (a late success, or the tool loop's own mapping).
+function isPublishableCancelStatus(status: ProviderJobStatus): boolean {
+    return status.state === 'cancel-requested'
+}
+
 export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): ProviderRequestJob {
     const finishMappedResult = (result: ProviderJobResult) => {
         if (result.type === 'success') {
@@ -72,10 +84,18 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
     }
     // Hoisted so the standalone cancel() is also a no-op once wait() settles.
     let settled = false
+    // Once a cancel was requested, a pre-cancel progress status (a poll that
+    // raced the cancel, or a cancel request that failed) must not regress the
+    // cancel-requested badge.
+    let cancelPublished = false
+    const isPreCancelState = (status: ProviderJobStatus) => (
+        status.state === 'submitted' || status.state === 'queued' || status.state === 'running'
+    )
     return decorateJob(job, {
         finishMappedResult,
         cancel: async () => {
             if (settled) return
+            cancelPublished = true
             safeStatus(() => publishBatchStatus(genId, { state: 'cancel-requested' }))
             try {
                 await job.cancel()
@@ -83,17 +103,16 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
                 console.error('[ModelPreset] batch cancel failed', err)
                 return
             }
-            if (!settled) safeStatus(() => publishBatchStatus(genId, job.getStatus()))
+            if (settled) return
+            const nextStatus = job.getStatus()
+            if (isPublishableCancelStatus(nextStatus)) safeStatus(() => publishBatchStatus(genId, nextStatus))
         },
         wait: async (options) => {
             let cancelStarted = false
-            const shouldDeferAbortedTerminalStatus = (status: ProviderJobStatus) => (
-                options?.signal?.aborted === true
-                && (status.state === 'failed' || status.state === 'expired' || status.state === 'canceled')
-            )
             const requestProviderCancel = async () => {
                 if (cancelStarted) return
                 cancelStarted = true
+                cancelPublished = true
                 if (!settled) safeStatus(() => publishBatchStatus(genId, { state: 'cancel-requested' }))
                 try {
                     await job.cancel()
@@ -109,8 +128,7 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
                 // A cancel that already reached a terminal state (or reports a
                 // pre-cancel state) must not end the toast before wait() reads
                 // the provider's actual outcome.
-                if (shouldDeferAbortedTerminalStatus(nextStatus)) return
-                if (nextStatus.state === 'submitted' || nextStatus.state === 'queued' || nextStatus.state === 'running') return
+                if (!isPublishableCancelStatus(nextStatus)) return
                 safeStatus(() => publishBatchStatus(genId, nextStatus))
             }
             const abortHandler = () => {
@@ -118,8 +136,13 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
                     console.error('[ModelPreset] batch cancel failed', err)
                 })
             }
+            // Progress only: wait()'s result (or finishMappedResult) owns the
+            // single terminal transition. A job's own terminal status can be
+            // remapped by its caller (a batch tool loop turns a failed later
+            // turn into a partial success), so ending the toast here would
+            // leave a 'failed' toast behind a successful answer.
             const forwardStatus = (status: ProviderJobStatus) => {
-                if (!settled && !shouldDeferAbortedTerminalStatus(status)) {
+                if (!settled && !isTerminalState(status) && !(cancelPublished && isPreCancelState(status))) {
                     safeStatus(() => publishBatchStatus(genId, status))
                 }
                 options?.onStatus?.(status)
@@ -129,7 +152,7 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
             // status first would flash the wrong badge.
             if (!options?.signal?.aborted) {
                 const currentStatus = job.getStatus()
-                if (!shouldDeferAbortedTerminalStatus(currentStatus)) {
+                if (!isTerminalState(currentStatus) && !(cancelPublished && isPreCancelState(currentStatus))) {
                     safeStatus(() => publishBatchStatus(genId, currentStatus))
                 }
             }
@@ -140,15 +163,18 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
                     options?.signal?.addEventListener('abort', abortHandler, { once: true })
                 }
                 const result = await job.wait({ ...options, onStatus: forwardStatus })
-                if (result.type === 'success') {
-                    if (!options?.deferSuccessStatus) finishMappedResult(result)
-                }
-                else if (options?.signal?.aborted) {
+                // Stop wins, even over a batch that completed before the
+                // provider saw the cancel: the send pipeline discards a late
+                // answer after Stop, so the toast must not end green either.
+                if (options?.signal?.aborted) {
                     safeStatus(() => {
                         addBadge(genId, { key: 'batch', text: requestStatusText('batchCanceled'), tone: 'warn' })
                         endStatus(genId, 'aborted', { now: Date.now() })
                     })
                     return { type: 'canceled', result: 'Aborted' }
+                }
+                else if (result.type === 'success') {
+                    if (!options?.deferSuccessStatus) finishMappedResult(result)
                 }
                 else if (result.type === 'canceled') {
                     safeStatus(() => publishBatchStatus(genId, { state: 'canceled', message: result.result }))
@@ -158,14 +184,13 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string): Prov
                 }
                 return result
             } catch (err) {
-                const outcome = options?.signal?.aborted ? 'aborted' : 'failed'
-                safeStatus(() => endStatus(genId, outcome, {
-                    now: Date.now(),
-                    error: outcome === 'failed' ? (err instanceof Error ? err.message : String(err)) : undefined,
-                }))
-                if (outcome === 'aborted') {
+                // Through publishBatchStatus so the batch badge ends too.
+                if (options?.signal?.aborted) {
+                    safeStatus(() => publishBatchStatus(genId, { state: 'canceled' }))
                     return { type: 'canceled', result: 'Aborted' }
                 }
+                const message = err instanceof Error ? err.message : String(err)
+                safeStatus(() => publishBatchStatus(genId, { state: 'failed', message }))
                 throw err
             } finally {
                 settled = true
