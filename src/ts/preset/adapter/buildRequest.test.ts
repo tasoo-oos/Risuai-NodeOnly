@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
-import { buildPreparedRequest } from './buildRequest'
+import { buildPreparedRequest, buildPresetHeaders } from './buildRequest'
 import { ModelPresetAdapterError } from './error'
 
 function makeSnapshot(overrides: Partial<ResolvedModelProfileSnapshot> = {}): ResolvedModelProfileSnapshot {
@@ -637,6 +637,81 @@ describe('buildPreparedRequest', () => {
         })
         const result = buildPreparedRequest({ preset, credential: { apiKey: 'sk' } })
         expect(result.headers['X-Vertex-AI-LLM-Shared-Request-Type']).toBe('flex')
+    })
+
+    test('later header layers replace or delete earlier ones regardless of name case', () => {
+        const preset = makePreset({
+            profileSnapshot: makeSnapshot({
+                headerTemplate: { 'Content-Type': 'application/json', 'X-Trace': 'template' },
+            }),
+            customHeaders: { 'content-type': 'text/plain', 'x-extra': '1' },
+            additionalParamsText: 'header::X-TRACE=typed\nheader::X-Extra={{none}}',
+        })
+        const result = buildPreparedRequest({ preset, credential: { apiKey: 'sk' } })
+        // One key per header name, so fetch() never joins two values and the
+        // server-side job transport (last key wins) sends the same thing.
+        expect(result.headers).toEqual({
+            'content-type': 'text/plain',
+            'X-TRACE': 'typed',
+            Authorization: 'Bearer sk',
+        })
+    })
+
+    test('a header-mapped schema field replaces a differently-cased template key and yields to later layers', () => {
+        const schema = [
+            {
+                key: 'apiKey', type: 'string' as const, label: 'API Key', secret: true,
+                mapsTo: { target: 'auth' as const, path: 'apiKey' },
+            },
+            {
+                key: 'tier', type: 'string' as const, label: 'Tier',
+                mapsTo: { target: 'header' as const, path: 'X-Tier' },
+            },
+        ]
+        const preset = makePreset({
+            profileSnapshot: makeSnapshot({
+                headerTemplate: { 'x-tier': 'template', 'X-TIER': 'template-dup' },
+                schema,
+            }),
+            userValues: { tier: 'field' },
+        })
+        expect(buildPresetHeaders(preset)).toEqual({ 'X-Tier': 'field' })
+        expect(buildPreparedRequest({ preset, credential: { apiKey: 'sk' } }).headers)
+            .toEqual({ 'X-Tier': 'field', Authorization: 'Bearer sk' })
+
+        expect(buildPresetHeaders({ ...preset, customHeaders: { 'x-tier': 'custom' } })).toEqual({ 'x-tier': 'custom' })
+        expect(buildPresetHeaders({ ...preset, additionalParamsText: 'header::x-TIER={{none}}' })).toEqual({})
+    })
+
+    test('buildPresetHeaders tolerates a malformed snapshot (no userValues, null schema entries, non-string path)', () => {
+        const preset = makePreset({
+            profileSnapshot: makeSnapshot({
+                schema: [null, { key: 'bad', type: 'string', label: 'x', default: 'v', mapsTo: { target: 'header', path: 42 } }] as never,
+            }),
+        })
+        delete (preset as { userValues?: unknown }).userValues
+        expect(buildPresetHeaders(preset)).toEqual({ 'Content-Type': 'application/json' })
+    })
+
+    test('additionalParamsText applies body and header lines once each', () => {
+        const preset = makePreset({
+            additionalParamsText: [
+                '# comment',
+                'temperature=0.7',
+                'top_k={{none}}',
+                'meta.tag="x"',
+                'header::X-A=1',
+                'header::x-a=2',
+            ].join('\n'),
+            profileSnapshot: makeSnapshot({ defaults: { top_k: 5 } }),
+        })
+        const result = buildPreparedRequest({ preset, credential: { apiKey: 'sk' } })
+        expect(result.body).toEqual({ model: 'demo-fast', temperature: 0.7, meta: { tag: 'x' } })
+        expect(result.headers).toEqual({
+            'Content-Type': 'application/json',
+            'x-a': '2',
+            Authorization: 'Bearer sk',
+        })
     })
 })
 

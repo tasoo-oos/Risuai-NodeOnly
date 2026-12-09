@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { ModelPreset, RegistryFieldSchema, RegistryUiSchema } from '../types'
+import { buildPreparedRequest } from '../adapter/buildRequest'
 import { loadBundledRegistry } from './loader'
 import { resolveSnapshot } from './snapshot'
 import {
@@ -11,6 +12,7 @@ import {
     readVertexBatchOutputUri,
     withVertexBatchSchema,
     withVertexBatchUiSchema,
+    withoutVertexBatchSchema,
 } from './vertexBatchTier'
 
 const VERTEX = ['google-gemini', 'vertex-gemini-native'] as const
@@ -266,6 +268,20 @@ describe('isVertexBatchHeaderValue', () => {
         expect(isVertexBatchHeaderValue({ [VERTEX_SHARED_REQUEST_TYPE_HEADER]: 'Batch' })).toBe(false)
         expect(isVertexBatchHeaderValue({})).toBe(false)
     })
+
+    test('matches the value fetch would send: trimmed, and every same-named key joined', () => {
+        expect(isVertexBatchHeaderValue({ [VERTEX_SHARED_REQUEST_TYPE_HEADER]: ' batch\t' })).toBe(true)
+        // Browser/Node fetch sends new Headers({A: 'batch', a: 'flex'}) as one
+        // 'batch, flex' header (buildPresetHeaders no longer produces this).
+        expect(isVertexBatchHeaderValue({
+            [VERTEX_SHARED_REQUEST_TYPE_HEADER]: 'batch',
+            'x-vertex-ai-llm-shared-request-type': 'flex',
+        })).toBe(false)
+        expect(isVertexBatchHeaderValue({
+            [VERTEX_SHARED_REQUEST_TYPE_HEADER]: 'flex',
+            'x-vertex-ai-llm-shared-request-type': 'batch',
+        })).toBe(false)
+    })
 })
 
 describe('bundled registry snapshot injection', () => {
@@ -311,6 +327,7 @@ describe('presetMaySelectVertexBatch', () => {
         fieldDefault?: string
         headerTemplate?: Record<string, string>
         customHeaders?: Record<string, string>
+        additionalParamsText?: string
         withHeaderField?: boolean
         adapterKind?: string
         providerBaseId?: string
@@ -343,6 +360,7 @@ describe('presetMaySelectVertexBatch', () => {
             },
             userValues: options.userValue === undefined ? {} : { sharedRequestType: options.userValue },
             customHeaders: options.customHeaders,
+            additionalParamsText: options.additionalParamsText,
             createdAt: 0,
             updatedAt: 0,
         }
@@ -359,15 +377,17 @@ describe('presetMaySelectVertexBatch', () => {
         expect(presetMaySelectVertexBatch(candidate({ userValue: 'flex' }))).toBe(false)
         expect(presetMaySelectVertexBatch(candidate({ fieldDefault: 'batch' }))).toBe(true)
         expect(presetMaySelectVertexBatch(candidate({ fieldDefault: 'batch', userValue: 'priority' }))).toBe(false)
-        // An empty user value falls back to the field default (B5).
-        expect(presetMaySelectVertexBatch(candidate({ fieldDefault: 'batch', userValue: '' }))).toBe(true)
+        // buildPreparedRequest treats an own '' user value as unset and does NOT
+        // fall back to the field default, so no header is sent.
+        expect(presetMaySelectVertexBatch(candidate({ fieldDefault: 'batch', userValue: '' }))).toBe(false)
         expect(presetMaySelectVertexBatch(candidate({ userValue: 'batch', withHeaderField: false }))).toBe(false)
     })
 
-    test('falls back to snapshot defaults and checks every header-mapped field', () => {
+    test('ignores snapshot body defaults and lets the last header-mapped field win', () => {
+        // Snapshot defaults only seed the body; they never become headers.
         const viaDefaults = candidate({})
         viaDefaults.profileSnapshot.defaults = { sharedRequestType: 'batch' }
-        expect(presetMaySelectVertexBatch(viaDefaults)).toBe(true)
+        expect(presetMaySelectVertexBatch(viaDefaults)).toBe(false)
 
         const multiple = candidate({ userValue: 'flex' })
         multiple.profileSnapshot.schema.push({
@@ -390,5 +410,101 @@ describe('presetMaySelectVertexBatch', () => {
         expect(presetMaySelectVertexBatch(candidate({
             headerTemplate: { [VERTEX_SHARED_REQUEST_TYPE_HEADER]: 'flex' },
         }))).toBe(false)
+    })
+
+    test('honours additionalParamsText header:: lines', () => {
+        expect(presetMaySelectVertexBatch(candidate({
+            additionalParamsText: `header::${VERTEX_SHARED_REQUEST_TYPE_HEADER}=batch`,
+        }))).toBe(true)
+        expect(presetMaySelectVertexBatch(candidate({
+            userValue: 'batch',
+            additionalParamsText: 'header::x-vertex-ai-llm-shared-request-type={{none}}',
+        }))).toBe(false)
+        expect(presetMaySelectVertexBatch(candidate({
+            userValue: 'batch',
+            customHeaders: { 'x-vertex-ai-llm-shared-request-type': 'flex' },
+        }))).toBe(false)
+    })
+
+    test('agrees with the prepared request headers across every header source', () => {
+        const H = VERTEX_SHARED_REQUEST_TYPE_HEADER
+        const lower = H.toLowerCase()
+        const userValues = [undefined, '', 'batch', ' batch ', 'flex', 'Batch']
+        const fieldDefaults = [undefined, 'batch', 'flex']
+        const headerTemplates = [undefined, { [H]: 'batch' }, { [lower]: 'flex' }]
+        const customHeaders = [undefined, { [lower]: 'batch' }, { [H]: 'flex' }, { [H.toUpperCase()]: ' batch' }]
+        const additional = [
+            undefined,
+            `header::${H}=batch`,
+            `header::${lower}=flex`,
+            `header::${H.toUpperCase()}={{none}}`,
+            `# note\nheader::${H}= batch\ntemperature=1`,
+        ]
+        const serviceAccountJson = JSON.stringify({ project_id: 'demo' })
+        let batch = 0
+        let online = 0
+        for (const userValue of userValues) {
+            for (const fieldDefault of fieldDefaults) {
+                for (const headerTemplate of headerTemplates) {
+                    for (const custom of customHeaders) {
+                        for (const additionalParamsText of additional) {
+                            const preset = candidate({
+                                userValue,
+                                fieldDefault,
+                                headerTemplate,
+                                customHeaders: custom,
+                                additionalParamsText,
+                            })
+                            const prepared = buildPreparedRequest({
+                                preset,
+                                credential: { apiKey: 'token' },
+                                serviceAccountJson,
+                            })
+                            const expected = isVertexBatchHeaderValue(prepared.headers)
+                            const label = JSON.stringify({ userValue, fieldDefault, headerTemplate, custom, additionalParamsText })
+                            expect(presetMaySelectVertexBatch(preset), label).toBe(expected)
+                            // Case-insensitive layering leaves at most one key.
+                            expect(Object.keys(prepared.headers).filter((k) => k.toLowerCase() === lower).length, label)
+                                .toBeLessThanOrEqual(1)
+                            if (expected) batch++
+                            else online++
+                        }
+                    }
+                }
+            }
+        }
+        expect(batch).toBeGreaterThan(0)
+        expect(online).toBeGreaterThan(0)
+    })
+})
+
+describe('withoutVertexBatchSchema', () => {
+    test('reverses the injection in schema and uiSchema without mutating the input', () => {
+        const schema = withVertexBatchSchema([sharedRequestTypeField()], ...VERTEX)
+        const uiSchema = withVertexBatchUiSchema(ui([{ key: 'sharedRequestType', widget: 'select', visibility: 'advanced', order: 1 }]), schema, ...VERTEX)
+        const stripped = withoutVertexBatchSchema(schema, uiSchema, 'google-gemini')
+        expect(batchValues(stripped.schema)).toEqual(['', 'flex', 'priority'])
+        expect(stripped.schema.some((f) => f.key === VERTEX_BATCH_OUTPUT_URI_KEY)).toBe(false)
+        expect(stripped.uiSchema.fields.map((f) => f.key)).toEqual(['sharedRequestType'])
+        expect(batchValues(schema)).toContain('batch')
+        expect(uiSchema.fields.map((f) => f.key)).toContain(VERTEX_BATCH_OUTPUT_URI_KEY)
+    })
+
+    test('drops a batch default and tolerates malformed fields', () => {
+        const field = { ...sharedRequestTypeField(), default: 'batch' }
+        const malformed = { key: 'odd', type: 'string', label: 'x', mapsTo: { target: 'header', path: 7 } } as unknown as RegistryFieldSchema
+        const stripped = withoutVertexBatchSchema([null as unknown as RegistryFieldSchema, malformed, field], ui([]), 'google-gemini')
+        expect(stripped.schema[2].default).toBeUndefined()
+        expect(field.default).toBe('batch')
+    })
+
+    test('keeps identity when there is nothing to strip or the adapter differs', () => {
+        const schema = [sharedRequestTypeField()]
+        const uiSchema = ui([])
+        const same = withoutVertexBatchSchema(schema, uiSchema, 'google-gemini')
+        expect(same.schema).toBe(schema)
+        expect(same.uiSchema).toBe(uiSchema)
+        const batch = withVertexBatchSchema(schema, ...VERTEX)
+        expect(withoutVertexBatchSchema(batch, uiSchema, 'openai-compatible').schema).toBe(batch)
     })
 })
