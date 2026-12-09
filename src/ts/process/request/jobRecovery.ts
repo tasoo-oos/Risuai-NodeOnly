@@ -542,10 +542,20 @@ function hasInlineErrorOnly(loc: LocatedChat, index: number): boolean {
     return message?.role === 'char' && isInlineErrorOnly(message.data)
 }
 
-function replaceInlineError(loc: LocatedChat, index: number, data: string, job: ModelJobRecord): boolean {
+function replaceInlineError(
+    loc: LocatedChat,
+    index: number,
+    data: string,
+    job: ModelJobRecord,
+    // True when `data` is the recovered reply (not another error): the live
+    // send gave up before its output pipeline ran, so the chat screen runs it,
+    // as for an inserted or filled recovery.
+    isReply = false,
+): boolean {
     const message = loc.chat.message[index]
     if (!message || message.data === data) return false
     message.data = data
+    if (isReply) message.recoveredOutputPending = true
     // throwError's message carries no message-level chatId; stamp it like a
     // live push so a later continue (which restamps generationInfo) still
     // matches this job.
@@ -638,7 +648,7 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
             const before = loc.chat.message[existingIdx]?.data?.length ?? 0
             const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
             const textChanged = hasInlineErrorOnly(loc, existingIdx)
-                ? replaceInlineError(loc, existingIdx, result.text, job)
+                ? replaceInlineError(loc, existingIdx, result.text, job, true)
                 : fillPartialMessage(loc, existingIdx, result.text)
             mutated = metadataChanged || textChanged
             const after = loc.chat.message[existingIdx]?.data?.length ?? 0
