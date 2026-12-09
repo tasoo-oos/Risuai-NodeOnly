@@ -44,7 +44,10 @@ export function buildVertexGeminiEndpointUrl(input: VertexEndpointInput): string
  */
 function vertexBase(input: VertexEndpointInput): string {
     const project = sanitize(input.project, 'project')
-    const location = sanitize(input.location, 'location')
+    // Vertex location ids are lowercase ('us-central1', 'global'); normalize a
+    // typed 'US-Central1' / 'Global' so the resource path is valid and 'global'
+    // still selects the unprefixed host.
+    const location = sanitize(input.location, 'location').toLowerCase()
     const host =
         location === 'global'
             ? 'aiplatform.googleapis.com'
@@ -123,19 +126,24 @@ const PROJECT_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9.:-]*$/
 const BATCH_MODEL_ID_REJECT = /[/?#\\:%\s\x00-\x1f\x7f]/
 
 export function vertexBatchEndpointFromChatUrl(chatUrl: string): VertexBatchEndpoint {
-    if (typeof chatUrl !== 'string' || hasUnsafeBatchChatUrl(chatUrl)) {
-        throw invalid(BATCH_ENDPOINT_MESSAGE)
-    }
+    if (typeof chatUrl !== 'string') throw invalid(BATCH_ENDPOINT_MESSAGE)
     const match = VERTEX_BATCH_ENDPOINT_RE.exec(chatUrl)
     if (!match) throw invalid(BATCH_ENDPOINT_MESSAGE)
+    const apiRoot = match[1]
     const project = match[3]
-    const location = match[4]
+    // Vertex location ids are lowercase and the server only accepts that form.
+    // vertexBase already lowercases; a static endpointUrl override may not, so
+    // the batch resource name is normalized here too rather than rejected.
+    const location = match[4].toLowerCase()
+    // Only apiRoot + parent are reused for the jobs URL; the discarded
+    // `/{model}:generateContent` tail (where encodeURIComponent turns a
+    // versioned id like `gemini-2.5-flash@001` into `%40`) is not checked.
+    if (hasUnsafeBatchUrlPrefix(`${apiRoot}/${match[2]}`)) throw invalid(BATCH_ENDPOINT_MESSAGE)
     if (!PROJECT_SEGMENT_RE.test(project) || project.includes('..')
         || !ALLOWED.test(location) || isDotSegment(project) || isDotSegment(location)) {
         throw invalid(BATCH_ENDPOINT_MESSAGE)
     }
-    const apiRoot = match[1]
-    const parent = match[2]
+    const parent = `projects/${project}/locations/${location}`
     return {
         apiRoot,
         parent,
@@ -147,13 +155,14 @@ export function vertexBatchEndpointFromChatUrl(chatUrl: string): VertexBatchEndp
 // before fetch() sends the request, so a '..' hidden behind them could escape
 // the apiRoot path (and carry the Bearer token elsewhere). Whitespace/control
 // characters and userinfo in the authority are rejected for the same reason.
-function hasUnsafeBatchChatUrl(chatUrl: string): boolean {
-    if (/[\\%]/.test(chatUrl)) return true
-    if (/[\s\x00-\x1f\x7f]/.test(chatUrl)) return true
-    const withoutScheme = chatUrl.replace(/^https:\/\//, '')
+// `prefix` is the retained `https://host[/gateway]/v1/projects/P/locations/L`.
+function hasUnsafeBatchUrlPrefix(prefix: string): boolean {
+    if (/[\\%]/.test(prefix)) return true
+    if (/[\s\x00-\x1f\x7f]/.test(prefix)) return true
+    const withoutScheme = prefix.replace(/^https:\/\//, '')
     const authority = withoutScheme.split(/[/?#]/)[0]
     if (authority.includes('@')) return true
-    const path = chatUrl.replace(/^https:\/\/[^/?#]+/, '').split(/[?#]/)[0]
+    const path = prefix.replace(/^https:\/\/[^/?#]+/, '')
     return path.split('/').some(isDotSegment)
 }
 
@@ -177,7 +186,9 @@ function isDotSegment(segment: string): boolean {
     return segment === '.' || segment === '..'
 }
 
-const ALLOWED = /^[a-z0-9][a-z0-9-]*$/iu
+// ASCII only: with the `u` flag `i` would also fold e.g. U+017F 'ſ' to 's',
+// letting a non-ASCII id through that no Vertex host or the server accepts.
+const ALLOWED = /^[A-Za-z0-9][A-Za-z0-9-]*$/
 
 function sanitize(value: string, field: string): string {
     if (typeof value !== 'string') {

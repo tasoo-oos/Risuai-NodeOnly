@@ -5,7 +5,8 @@ import { resolveSnapshot } from '../registry/snapshot'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
 import { ModelPresetAdapterError } from './error'
 import * as serviceAccountCache from './googleServiceAccount/cache'
-import { sendGoogleChatRequest, streamGoogleChatRequest } from './googleGemini'
+import { prepareGoogleChatRequest, sendGoogleChatRequest, streamGoogleChatRequest } from './googleGemini'
+import { vertexBatchEndpointFromChatUrl, vertexBatchModelPath } from './vertexEndpoint'
 import type { AdapterCacheContext, AdapterChatMessage } from './types'
 
 // Minimal SA JSON that parseServiceAccountJson accepts; the token exchange is
@@ -1166,5 +1167,65 @@ describe('context caching wiring', () => {
             { apiKey: 'k' },
         )
         expect(result.usage).toEqual({ promptTokens: 10, completionTokens: 2, totalTokens: 12, cachedTokens: 7 })
+    })
+})
+
+describe('prepareGoogleChatRequest (Vertex batch input)', () => {
+    afterEach(() => {
+        vi.restoreAllMocks()
+    })
+
+    function vertexBatchPreset(userValues: Record<string, unknown>, overrides: Partial<ModelPreset> = {}): ModelPreset {
+        return {
+            id: 'preset-vertex',
+            name: 'Vertex',
+            profileSnapshot: resolveSnapshot(loadBundledRegistry(), 'vertex-gemini-native:gemini-25-flash'),
+            userValues: { serviceAccountJson: VERTEX_SA_JSON, sharedRequestType: 'batch', ...userValues },
+            createdAt: 0,
+            updatedAt: 0,
+            ...overrides,
+        }
+    }
+
+    test('keeps the shared-request-type header, strips body.model and never adds cachedContent or batchOutputUri', async () => {
+        stubServiceAccountToken('ya29.batch')
+        const prepared = await prepareGoogleChatRequest(
+            vertexBatchPreset({ batchOutputUri: 'gs://bucket/prefix' }, { customBody: { model: 'other' } }),
+            {
+                messages: [
+                    { role: 'system', content: 'Sys', cachePoint: true },
+                    { role: 'user', content: 'Hi', cachePoint: true },
+                ],
+                cache: { promptCaching: { enabled: true }, chatKey: 'chat-1', task: 'model', presetId: 'preset-vertex' },
+            },
+            { apiKey: VERTEX_SA_JSON },
+        )
+        expect(prepared.headers['X-Vertex-AI-LLM-Shared-Request-Type']).toBe('batch')
+        expect(prepared.body.model).toBeUndefined()
+        expect(prepared.body.cachedContent).toBeUndefined()
+        expect(JSON.stringify(prepared.body)).not.toContain('gs://bucket')
+        expect(JSON.stringify(prepared.headers)).not.toContain('gs://bucket')
+        expect(prepared.url).not.toContain('gs://bucket')
+        expect(prepared.modelId).toBe('gemini-2.5-flash')
+    })
+
+    test('a versioned model id and upper-case location still yield a target the server accepts', async () => {
+        stubServiceAccountToken('ya29.batch')
+        const prepared = await prepareGoogleChatRequest(
+            vertexBatchPreset({ modelId: 'gemini-2.5-flash@001', location: 'US-Central1', projectId: 'my-proj' }),
+            { messages: messagesWithSystem },
+            { apiKey: VERTEX_SA_JSON },
+        )
+        expect(prepared.url).toBe(
+            'https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash%40001:generateContent',
+        )
+        const endpoint = vertexBatchEndpointFromChatUrl(prepared.url)
+        expect(endpoint.jobsUrl).toBe(
+            'https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/batchPredictionJobs',
+        )
+        const modelPath = vertexBatchModelPath(prepared.modelId)
+        expect(modelPath).toBe('publishers/google/models/gemini-2.5-flash@001')
+        // server/node/model-jobs.cjs VERTEX_MODEL_PATH_RE
+        expect(/^publishers\/google\/models\/[^/?#\\:%\s\x00-\x1f\x7f]+$/.test(modelPath)).toBe(true)
     })
 })

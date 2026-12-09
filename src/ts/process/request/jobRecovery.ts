@@ -109,6 +109,10 @@ export const JOB_POLL_MAX_MS = JOB_POLL_INTERVAL_MS
 // server-recorded provider deadline instead (they can run for days).
 export const JOB_POLL_DEADLINE_MS = 65 * 60 * 1000
 const BATCH_POLL_GRACE_MS = 5 * 60 * 1000
+// How long a reattached poller leaves a finished, unclaimed batch to a live
+// observer in another tab (which polls every 5 s and claims on read) before
+// slotting the answer in itself.
+export const BATCH_TERMINAL_HANDOFF_MS = 15_000
 
 function statusEnabled(): boolean {
     try {
@@ -515,6 +519,38 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     return true
 }
 
+// A message that holds nothing but inline ```risuerror``` blocks — what the
+// live path's throwError writes when a wait failed before the answer arrived
+// (e.g. "Batch status unavailable; the answer will be recovered…"), stamped
+// with this generation's id. It is a placeholder, not an answer: recovery must
+// replace it whatever the lengths, or a short real answer would be dropped and
+// the job claimed (and a later failure would leave the stale block behind).
+const INLINE_ERROR_BLOCK = /^```risuerror\n[\s\S]*?\n```$/
+export function isInlineErrorOnly(data: string | undefined): boolean {
+    const trimmed = data?.trim() ?? ''
+    if (!INLINE_ERROR_BLOCK.test(trimmed)) return false
+    // Exactly one fenced block: an opening risuerror fence and its closing
+    // fence, nothing else (a reply followed by an error has more text).
+    return trimmed.split('```').length === 3
+}
+
+function hasInlineErrorOnly(loc: LocatedChat, index: number): boolean {
+    const message = loc.chat.message[index]
+    return message?.role === 'char' && isInlineErrorOnly(message.data)
+}
+
+function replaceInlineError(loc: LocatedChat, index: number, data: string, job: ModelJobRecord): boolean {
+    const message = loc.chat.message[index]
+    if (!message || message.data === data) return false
+    message.data = data
+    // throwError's message carries no message-level chatId; stamp it like a
+    // live push so a later continue (which restamps generationInfo) still
+    // matches this job.
+    if (!message.chatId && job.generationId) message.chatId = job.generationId
+    bumpReload(loc)
+    return true
+}
+
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
@@ -565,7 +601,14 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
         // With the live message already in the chat the user saw this failure as
         // it happened; an error block on top would only duplicate it.
         diag(`recover ${job.id.slice(0, 8)}: failed job, existingIdx=${existingIdx}`)
-        const mutated = existingIdx === -1 && insertJobError(loc, job, job.error ?? 'Model request failed')
+        const error = job.error ?? 'Model request failed'
+        // The live wait can end before the job does (a batch's "will be
+        // recovered" / a relay's "still generating" placeholder): swap that
+        // stale block for the job's real error.
+        const mutated = existingIdx === -1
+            ? insertJobError(loc, job, error)
+            : hasInlineErrorOnly(loc, existingIdx)
+                && replaceInlineError(loc, existingIdx, `\`\`\`risuerror\n${error}\n\`\`\``, job)
         if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
         await claimJob(job.id)
         if (job.jobType === 'batch') clearPendingSend(job.chatId)
@@ -591,7 +634,9 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
         } else {
             const before = loc.chat.message[existingIdx]?.data?.length ?? 0
             const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
-            const textChanged = fillPartialMessage(loc, existingIdx, result.text)
+            const textChanged = hasInlineErrorOnly(loc, existingIdx)
+                ? replaceInlineError(loc, existingIdx, result.text, job)
+                : fillPartialMessage(loc, existingIdx, result.text)
             mutated = metadataChanged || textChanged
             const after = loc.chat.message[existingIdx]?.data?.length ?? 0
             // Independent read-back through a FRESH proxied lookup: proves the
@@ -609,6 +654,9 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
     } else {
         diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${existingIdx}`, result.error)
         if (existingIdx === -1) mutated = insertJobError(loc, job, result.error)
+        else if (hasInlineErrorOnly(loc, existingIdx)) {
+            mutated = replaceInlineError(loc, existingIdx, `\`\`\`risuerror\n${result.error}\n\`\`\``, job)
+        }
     }
     if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
     await claimJob(job.id)
@@ -712,11 +760,18 @@ async function pollRunningJob(
         && (job.batchCancelRequested === true || job.batchState === 'cancel-requested')
     let cancelDelivered = isBatch && job.batchCancelRequested === true
     let lastBatchBadge = ''
-    const updateBatchBadge = (current: ModelJobRecord) => {
-        if (!statusId) return
+    // When this poller first saw the batch terminal and unclaimed.
+    let terminalSeenAt: number | undefined
+    // Tracked independently of the status toast: with request status off
+    // (no statusId) a cancel requested from another tab must still win.
+    const noteCancelRequested = (current: ModelJobRecord) => {
         if (current.batchCancelRequested === true || current.batchState === 'cancel-requested') {
             cancelRequested = true
         }
+    }
+    const updateBatchBadge = (current: ModelJobRecord) => {
+        noteCancelRequested(current)
+        if (!statusId) return
         const badge = `${cancelRequested}|${current.batchState ?? ''}`
         if (badge === lastBatchBadge) return
         lastBatchBadge = badge
@@ -730,6 +785,17 @@ async function pollRunningJob(
             endGeneration(genKey)
         }
         if (statusId) {
+            // Replace the 'Batch running' badge with the outcome, like a live
+            // batch's terminal badge (batchStatusJob.ts).
+            if (isBatch) {
+                safeStatus(() => addBadge(statusId, outcome === 'done'
+                    ? { key: 'batch', text: requestStatusText('batchSucceeded'), tone: 'success' }
+                    : {
+                        key: 'batch',
+                        text: requestStatusText(outcome === 'failed' ? 'batchFailed' : 'batchCanceled'),
+                        tone: 'warn',
+                    }))
+            }
             safeStatus(() => endStatus(statusId, outcome, { now: Date.now(), error }))
         }
     }
@@ -783,6 +849,7 @@ async function pollRunningJob(
         } catch {
             continue
         }
+        if (isBatch) noteCancelRequested(current)
         if (current.status === 'running') {
             if (isBatch) {
                 if (current.batchCancelRequested === true) cancelDelivered = true
@@ -791,19 +858,34 @@ async function pollRunningJob(
             continue
         }
         diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
+        if (isBatch && cancelRequested) {
+            // Stop wins: never slot in an answer that arrived after the user
+            // asked to cancel. Claim a completed (or failed — the server may
+            // finalize a canceled batch as failed) job so boot recovery does
+            // not insert its answer or an error block later either. Checked
+            // before the claimed branch so a batch another tab canceled and
+            // claimed still ends as canceled here.
+            if (current.claimed !== true && (current.status === 'done' || current.status === 'failed')) {
+                await claimJob(job.id)
+            }
+            finish('aborted')
+            return
+        }
         if (current.claimed === true) {
             // Another tab/device already collected this terminal job; it owns
             // the message and its post-processing. Do not slot a raw copy in.
             finish(current.status, current.status === 'failed' ? current.error : undefined)
             return
         }
-        if (isBatch && cancelRequested) {
-            // Stop wins: never slot in an answer that arrived after the user
-            // asked to cancel. Claim a completed job so boot recovery does not
-            // insert it later either.
-            if (current.status === 'done') await claimJob(job.id)
-            finish('aborted')
-            return
+        if (isBatch && current.status !== 'aborted') {
+            // Hand-off grace: the send that started this batch may still be
+            // live in another tab, polling on the same cadence. Its observer
+            // claims the job right after reading the answer and runs the full
+            // post-processing; slotting a raw copy here first would duplicate
+            // the reply. Re-check once the grace has passed — still unclaimed
+            // means nobody else is collecting it.
+            if (terminalSeenAt === undefined) terminalSeenAt = Date.now()
+            if (Date.now() - terminalSeenAt < BATCH_TERMINAL_HANDOFF_MS) continue
         }
         if (current.status !== 'aborted') {
             try {
@@ -922,6 +1004,45 @@ function scheduleDeferredDiscovery(delayMs: number): void {
     }, delayMs)
 }
 
+// When this client first deferred each job, so the TOTAL hand-off wait is
+// capped by the client clock: endedAt is the server's clock, and a server
+// running ahead would otherwise re-defer the job on every pass for the whole
+// skew. Entries are dropped once the job is no longer deferred.
+const handoffFirstSeenAt = new Map<string, number>()
+
+// How much of the hand-off grace is left for a batch that ended recently and
+// is still unclaimed (0 = recover now).
+function batchHandoffRemainingMs(job: ModelJobRecord): number {
+    if (job.jobType !== 'batch' || job.batchCancelRequested === true
+        || (job.status !== 'done' && job.status !== 'failed')
+        || typeof job.endedAt !== 'number') {
+        handoffFirstSeenAt.delete(job.id)
+        return 0
+    }
+    const now = Date.now()
+    const fromEndedAt = job.endedAt + BATCH_TERMINAL_HANDOFF_MS - now
+    if (fromEndedAt <= 0) {
+        handoffFirstSeenAt.delete(job.id)
+        return 0
+    }
+    const firstSeen = handoffFirstSeenAt.get(job.id) ?? now
+    handoffFirstSeenAt.set(job.id, firstSeen)
+    const remaining = Math.max(0, Math.min(fromEndedAt, firstSeen + BATCH_TERMINAL_HANDOFF_MS - now))
+    if (remaining === 0) handoffFirstSeenAt.delete(job.id)
+    return remaining
+}
+
+// Own timer (not scheduleDeferredDiscovery's): a hand-off re-check must not
+// replace the pending-send deferral, and vice versa.
+let handoffDiscoveryTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleHandoffDiscovery(delayMs: number): void {
+    if (handoffDiscoveryTimer !== null) clearTimeout(handoffDiscoveryTimer)
+    handoffDiscoveryTimer = setTimeout(() => {
+        handoffDiscoveryTimer = null
+        void recoverModelJobs()
+    }, delayMs)
+}
+
 let retryDiscoveryTimer: ReturnType<typeof setTimeout> | null = null
 function scheduleDiscoveryRetry(delayMs: number): void {
     if (retryDiscoveryTimer !== null) clearTimeout(retryDiscoveryTimer)
@@ -998,7 +1119,21 @@ async function runDiscovery(): Promise<void> {
         // the job until the next return — the exact failure mode the retry
         // exists for. Genuinely broken jobs cannot loop: the budget is bounded.
         let jobFailures = false
+        let handoffWaitMs: number | undefined
         for (const job of unclaimedJobs) {
+            // This tab's reattached poller owns the job (and applies its own
+            // hand-off grace). Recovering it here too would race that poller
+            // into a duplicate message.
+            if (attachedJobs.has(job.id)) continue
+            // Same hand-off grace as pollRunningJob: a batch that just ended
+            // may still be collected by its live send in another tab (which
+            // runs the full post-processing). Re-check once the grace passed.
+            const handoffLeft = batchHandoffRemainingMs(job)
+            if (handoffLeft > 0) {
+                handoffWaitMs = Math.min(handoffWaitMs ?? handoffLeft, handoffLeft)
+                diag(`recover ${job.id.slice(0, 8)}: batch just ended -> hand-off grace ${handoffLeft}ms`)
+                continue
+            }
             try {
                 await recoverTerminalJob(job)
             } catch (err) {
@@ -1034,6 +1169,7 @@ async function runDiscovery(): Promise<void> {
             discoveryRetries = 0
             clearDiscoveryRetry()
         }
+        if (handoffWaitMs !== undefined) scheduleHandoffDiscovery(handoffWaitMs + 1000)
     } catch (err) {
         console.warn('[ModelJobRecovery] discovery failed', err)
         scheduleRetryIfBudgeted()

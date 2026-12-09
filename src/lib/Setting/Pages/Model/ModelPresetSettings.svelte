@@ -24,6 +24,7 @@
     import { DBState, openModelProfileBrowser, modelProfileReplaceTarget, openModelPresetEditId, ModelPresetListTabIndex } from "src/ts/stores.svelte";
     import { alertConfirm, notifySuccess } from "src/ts/alert";
     import { testModelPreset, type ModelPresetTestResult } from "src/ts/process/request/request";
+    import { presetAnthropicCacheTtl } from "src/ts/process/request/modelPresetBinding";
     import { getOfficialRegistry, getPresetUpdateStatus, syncRemoteRegistry } from "src/ts/preset/registry";
     import { buildSeenMap, computeRegistryNotice, noticeCount } from "src/ts/preset/registry/notice";
     import { TOOL_CAPABLE_ADAPTER_KINDS, VISION_CAPABLE_ADAPTER_KINDS, type AnthropicCacheTtl } from "src/ts/preset/types";
@@ -392,7 +393,7 @@
                                 <span class="text-xs text-textcolor2">{language.modelPresetAnthropicCacheHelp}</span>
                             </div>
                             <SegmentedControl
-                                bind:value={() => editingPreset!.anthropicCacheTtl ?? '5m', (v) => { editingPreset!.anthropicCacheTtl = v as AnthropicCacheTtl }}
+                                bind:value={() => presetAnthropicCacheTtl(editingPreset!), (v) => { editingPreset!.anthropicCacheTtl = v as AnthropicCacheTtl }}
                                 size="sm"
                                 className="shrink-0 mb-0!"
                                 options={anthropicCacheOptions}

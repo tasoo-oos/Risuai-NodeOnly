@@ -221,7 +221,9 @@ async function prepareAnthropicBody(
         // anthropic-compatible proxies pinned to the beta contract may still
         // reject a bare `ttl`. Never clobber a user-supplied header.
         const headers = prepared.headers as Record<string, string>
-        if (!headers['anthropic-beta'] && !headers['Anthropic-Beta']) {
+        // Any casing counts: a second differently-cased key would be joined
+        // (or dropped) by the transport.
+        if (!Object.keys(headers).some((name) => name.toLowerCase() === 'anthropic-beta')) {
             headers['anthropic-beta'] = 'extended-cache-ttl-2025-04-11'
         }
     }

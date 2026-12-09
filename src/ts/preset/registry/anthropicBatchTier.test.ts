@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest'
 import type { RegistryFieldSchema } from '../types'
 import { loadBundledRegistry } from './loader'
 import { resolveSnapshot } from './snapshot'
-import { withAnthropicBatchServiceTier } from './anthropicBatchTier'
+import { withAnthropicBatchServiceTier, withoutAnthropicBatchServiceTier } from './anthropicBatchTier'
 
 function serviceTierField(values: string[] = ['auto', 'standard_only']): RegistryFieldSchema {
     return {
@@ -70,5 +70,25 @@ describe('withAnthropicBatchServiceTier', () => {
                 expect(tierValues(profile.schema ?? []) ?? [], profile.id).not.toContain('batch')
             }
         }
+    })
+})
+
+describe('withoutAnthropicBatchServiceTier', () => {
+    test('removes the Batch option (and a batch default) without mutating the input', () => {
+        const injected = withAnthropicBatchServiceTier([serviceTierField()], 'anthropic-messages', 'anthropic')
+        const stripped = withoutAnthropicBatchServiceTier(injected, 'anthropic-messages')
+        expect(stripped[0].enum?.map((o) => o.value)).toEqual(['auto', 'standard_only'])
+        expect(injected[0].enum?.map((o) => o.value)).toContain('batch')
+
+        const withDefault = [{ ...serviceTierField(), default: 'batch' }]
+        expect(withoutAnthropicBatchServiceTier(withDefault, 'anthropic-messages')[0].default).toBeUndefined()
+        expect(withDefault[0].default).toBe('batch')
+    })
+
+    test('keeps identity when there is nothing to strip or the adapter differs', () => {
+        const plain = [serviceTierField()]
+        expect(withoutAnthropicBatchServiceTier(plain, 'anthropic-messages')).toBe(plain)
+        const batch = [serviceTierField(['auto', 'batch'])]
+        expect(withoutAnthropicBatchServiceTier(batch, 'openai-compatible')).toBe(batch)
     })
 })

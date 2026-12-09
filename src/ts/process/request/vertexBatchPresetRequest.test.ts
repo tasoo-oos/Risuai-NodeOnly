@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import type { ModelPreset } from 'src/ts/preset/types'
+import { get } from 'svelte/store'
 
 // request.ts sits on top of the whole app graph; the preset pipeline only needs
 // these seams, so mock the DB/UI/transport modules it imports instead of loading
@@ -66,7 +67,8 @@ vi.mock('src/ts/preset/adapter/googleServiceAccount/cache', async (importOrigina
     getDefaultServiceAccountTokenCache: () => tokenCache,
 }))
 
-const { requestModelPreset } = await import('./request')
+const { requestModelPreset, createPresetBatchJobResponse } = await import('./request')
+const genState = await import('src/ts/process/generationState')
 
 beforeEach(() => {
     h.fetchNative.mockReset()
@@ -407,6 +409,8 @@ describe('requestModelPreset — Vertex batch send', () => {
                 success: true,
                 url: JOBS_URL,
                 responseBody: expect.stringContaining(JOB_NAME),
+                // The submit row is emitted after the route is known.
+                route: 'job',
             })
         } finally {
             globalThis.fetch = originalFetch
@@ -518,6 +522,7 @@ describe('requestModelPreset — Anthropic batch with server-side requests ON', 
             expect(submitBody.requests[0].params).not.toHaveProperty('service_tier')
             expect(submitBody.requests[0].params.model).toBe('claude-test')
             expect(h.recordRequestLog).toHaveBeenCalledTimes(1)
+            expect(h.recordRequestLog.mock.calls[0][0]).toMatchObject({ route: 'job' })
         } finally {
             globalThis.fetch = originalFetch
         }
@@ -534,8 +539,101 @@ describe('requestModelPreset — Anthropic batch with server-side requests ON', 
         try {
             const res = await requestModelPreset(requestArg({ realChatId: 'chat-real-3' }), anthropicBatchPreset())
             expect(res).toMatchObject({ type: 'fail', result: 'upstream timed out', noRetry: true })
+            // A real server error is not "endpoint missing": no browser batch.
+            expect(h.fetchNative).not.toHaveBeenCalled()
         } finally {
             globalThis.fetch = originalFetch
+        }
+    })
+
+    test.each([404, 405, 501])('a server without the batch endpoint (HTTP %i) falls back to the browser batch', async (status) => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') return jsonResponse({ error: 'Not found' }, status)
+            throw new Error(`unexpected fetch ${url}`)
+        }) as typeof fetch
+        try {
+            const calls = captureNative((call) => {
+                if (call.method === 'POST' && call.url === 'https://api.anthropic.com/v1/messages/batches') {
+                    return jsonResponse({ id: 'msgbatch_browser', processing_status: 'in_progress' })
+                }
+                throw new Error(`unexpected ${call.method} ${call.url}`)
+            })
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real-4' }), anthropicBatchPreset())
+            expect(res.type).toBe('job')
+            expect(calls).toHaveLength(1)
+            expect(calls[0].url).toBe('https://api.anthropic.com/v1/messages/batches')
+            // Only the browser submit row; the browser path is not a 'job' route.
+            expect(h.recordRequestLog).toHaveBeenCalledTimes(1)
+            expect(h.recordRequestLog.mock.calls[0][0].route).not.toBe('job')
+        } finally {
+            globalThis.fetch = originalFetch
+        }
+    })
+})
+
+describe('requestModelPreset — Vertex server batch fallback', () => {
+    test('a server without the batch endpoint falls back to the browser upload + create', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') return jsonResponse({ error: 'Not found' }, 404)
+            throw new Error(`unexpected fetch ${url}`)
+        }) as typeof fetch
+        try {
+            const calls = captureNative((call) => {
+                if (isUploadCall(call)) return jsonResponse({ name: 'ignored' })
+                if (isCreateCall(call)) return jsonResponse({ name: JOB_NAME, state: 'JOB_STATE_PENDING' })
+                throw new Error(`unexpected ${call.method} ${call.url}`)
+            })
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real-5' }), vertexPreset({}))
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') return
+            expect(res.job.kind).toBe('batch-prediction-job')
+            expect(calls.map((call) => isUploadCall(call) || isCreateCall(call))).toEqual([true, true])
+        } finally {
+            globalThis.fetch = originalFetch
+        }
+    })
+})
+
+describe('createPresetBatchJobResponse', () => {
+    test('keeps the chat batch-waiting until a cancel for a Stop during submit has been sent', async () => {
+        const key = genState.chatGenKey('chat-guard')
+        genState.startGeneration(key, 'gen-guard')
+        const controller = new AbortController()
+        let batchWaitDuringCancel: boolean | undefined
+        const job = {
+            id: 'job-guard', provider: 'test', kind: 'batch', createdAt: 0,
+            getStatus: () => ({ state: 'submitted' as const }),
+            cancel: async () => {
+                await Promise.resolve()
+                batchWaitDuringCancel = get(genState.generationStates).get(key)?.batchWait
+            },
+            wait: async () => ({ type: 'canceled' as const }),
+            waitForResponse: async () => ({ type: 'canceled' as const }),
+        }
+        try {
+            const res = await createPresetBatchJobResponse({
+                preset: anthropicBatchPreset(),
+                wireModel: 'claude-test',
+                chatId: 'chat-guard',
+                abortSignal: controller.signal,
+                abandonAfterMs: 1000,
+                submit: async () => {
+                    // Stop lands while the create call is in flight.
+                    controller.abort()
+                    return { ok: true, job }
+                },
+            })
+            expect(res?.type).toBe('job')
+            expect(batchWaitDuringCancel).toBe(true)
+            expect(get(genState.generationStates).get(key)?.batchWait).toBe(false)
+        } finally {
+            genState.endGeneration(key)
         }
     })
 })

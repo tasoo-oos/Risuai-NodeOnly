@@ -82,7 +82,13 @@ export async function resolveRequestJob(
     signal?: AbortSignal | null,
 ): Promise<Exclude<requestDataResponse, { type: 'job' }>> {
     if (res.type !== 'job') return res
-    const result = await res.job.wait({ signal })
+    let result: ProviderJobResult
+    try {
+        result = await res.job.wait({ signal })
+    } catch (error) {
+        // Callers expect requestChatData's { type: 'fail' } shape, never a throw.
+        result = { type: 'fail', result: error instanceof Error ? error.message : String(error) }
+    }
     if (result.type === 'success') {
         return { type: 'success', result: result.result, special: res.special, model: res.model, modelLabel: res.modelLabel }
     }
@@ -92,5 +98,50 @@ export async function resolveRequestJob(
         special: res.special,
         model: res.model,
         modelLabel: res.modelLabel,
+    }
+}
+
+// A run of consecutive transient read failures in a browser-side poll loop,
+// measured in "active" time rather than wall-clock time. A suspended tab
+// (screen lock, backgrounded mobile browser) freezes the loop, so the gap
+// before a failure is not evidence of an outage: the first failure of a run
+// counts nothing (time since the last success is not counted) and every later
+// gap counts at most stepCapMs. Slow failures (a request hanging 30-60 s on a
+// proxy/TCP timeout) still count in full, so the window cannot stretch to
+// hours as a "failure count x poll interval" bound would.
+export const TRANSIENT_OUTAGE_STEP_CAP_MS = 2 * 60 * 1000
+export const TRANSIENT_OUTAGE_MIN_FAILURES = 3
+
+export class TransientOutage {
+    private lastFailureAt?: number
+    private activeMs = 0
+    private failures = 0
+    private readonly stepCapMs: number
+    private readonly minFailures: number
+
+    constructor(
+        private readonly windowMs: number,
+        options: { stepCapMs?: number; minFailures?: number } = {},
+    ) {
+        this.stepCapMs = options.stepCapMs ?? TRANSIENT_OUTAGE_STEP_CAP_MS
+        this.minFailures = options.minFailures ?? TRANSIENT_OUTAGE_MIN_FAILURES
+    }
+
+    fail(now: number): void {
+        if (this.lastFailureAt !== undefined) {
+            this.activeMs += Math.min(Math.max(0, now - this.lastFailureAt), this.stepCapMs)
+        }
+        this.lastFailureAt = now
+        this.failures += 1
+    }
+
+    reset(): void {
+        this.lastFailureAt = undefined
+        this.activeMs = 0
+        this.failures = 0
+    }
+
+    lost(): boolean {
+        return this.failures >= this.minFailures && this.activeMs > this.windowMs
     }
 }

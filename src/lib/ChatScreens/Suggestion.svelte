@@ -81,24 +81,30 @@
 
             progress = true
             progressChatPage = chatPage
-            abortController = new AbortController()
+            // Per-run controller: a batch job can outlive this run, and a newer
+            // run replaces the component-level controller.
+            const runController = new AbortController()
+            abortController = runController
             requestChatData({
                 formated: promptbody,
                 bias: {},
                 currentChar : currentChar as character
-            }, 'submodel', abortController.signal).then(async rq2=>{
-                rq2 = await resolveRequestJob(rq2, abortController.signal)
+            }, 'submodel', runController.signal).then(async rq2=>{
+                rq2 = await resolveRequestJob(rq2, runController.signal)
                 let resultText = ''
                 if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline'){
                     resultText = rq2.result
                 }
-                if(resultText && progress){
+                if(resultText && progress && abortController === runController && !runController.signal.aborted){
                     var suggestMessagesNew = resultText.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
                     const db:Database = DBState.db;
                     db.characters[$selectedCharID].chats[currentChar.chatPage].suggestMessages = suggestMessagesNew
                     suggestMessages = suggestMessagesNew
                 }
-                progress = false
+            }).catch((e) => {
+                console.error('[Suggestion] request failed', e)
+            }).finally(() => {
+                if(abortController === runController) progress = false
             })
             }
     })
@@ -116,7 +122,12 @@
         }
     }
 
-    onDestroy(unsub)
+    onDestroy(() => {
+        unsub()
+        // A batch-backed run must not outlive the component (and write into
+        // whatever chat is selected by then).
+        abortController?.abort()
+    })
 
     $effect.pre(() => {
         $selectedCharID
