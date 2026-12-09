@@ -13,6 +13,7 @@ import type {
     RegistryUiField,
     ResolvedModelProfileSnapshot,
 } from '../types'
+import { buildPresetHeaders } from '../adapter/buildRequest'
 
 export const VERTEX_BATCH_SHARED_REQUEST_TYPE = 'batch'
 export const VERTEX_SHARED_REQUEST_TYPE_HEADER = 'X-Vertex-AI-LLM-Shared-Request-Type'
@@ -144,39 +145,80 @@ export function readVertexBatchOutputUri(preset: ModelPreset): string | undefine
     return undefined
 }
 
+/**
+ * True when the shared-request-type header that actually reaches the wire is
+ * `batch`. buildPresetHeaders keeps one key per header name, but an arbitrary
+ * record may hold several differently-cased keys; fetch's Headers then sends
+ * ONE header whose value is every matching value, whitespace-trimmed, joined
+ * with ', ' in insertion order. Detection mirrors that, so e.g. 'batch' plus a
+ * later 'flex' is not batch (the wire carries 'batch, flex') and ' batch ' is.
+ */
 export function isVertexBatchHeaderValue(headers: Record<string, string>): boolean {
-    for (const [name, value] of Object.entries(headers ?? {})) {
-        if (name.toLowerCase() === VERTEX_SHARED_REQUEST_TYPE_HEADER.toLowerCase()
-            && value === VERTEX_BATCH_SHARED_REQUEST_TYPE) return true
+    const name = VERTEX_SHARED_REQUEST_TYPE_HEADER.toLowerCase()
+    const values: string[] = []
+    for (const [key, value] of Object.entries(headers ?? {})) {
+        if (key.toLowerCase() === name) values.push(String(value).trim())
     }
-    return false
+    return values.length > 0 && values.join(', ') === VERTEX_BATCH_SHARED_REQUEST_TYPE
 }
 
 /**
- * Cheap pre-check used before preparing an online Vertex request: could this
- * preset produce the batch header at all? The prepared headers remain the
- * authoritative confirmation; this only avoids cloning/encoding the body (and a
- * potential OAuth lookup) for the ordinary Standard/Flex/Priority presets.
+ * Pre-check used before preparing an online Vertex request: will this preset
+ * send the batch header? Uses the same header builder as buildPreparedRequest
+ * (template, schema fields, customHeaders, additionalParamsText `header::`
+ * lines), so it agrees with the prepared headers, but skips the body encoding
+ * and the potential OAuth lookup for ordinary Standard/Flex/Priority presets.
+ * The prepared headers remain the authoritative confirmation.
  */
 export function presetMaySelectVertexBatch(preset: ModelPreset): boolean {
     const snapshot = preset.profileSnapshot
     if (!isVertexGeminiBatchProvider(snapshot.adapterKind, snapshot.providerBaseId)) return false
-    if (isVertexBatchHeaderValue(preset.customHeaders ?? {})) return true
-    if (isVertexBatchHeaderValue(snapshot.headerTemplate ?? {})) return true
+    return isVertexBatchHeaderValue(buildPresetHeaders(preset))
+}
+
+/**
+ * Reverse of withVertexBatchSchema/withVertexBatchUiSchema for a profile
+ * exported as a custom profile: custom providers are never batch-eligible, so a
+ * "Batch" choice there would send the batch header to the online endpoint, and
+ * the output URI field would do nothing. Applies to any google-gemini schema
+ * (the export's provider id is about to change).
+ */
+export function withoutVertexBatchSchema<U extends ResolvedModelProfileSnapshot['uiSchema']>(
+    schema: RegistryFieldSchema[],
+    uiSchema: U,
+    adapterKind: AdapterKind | string,
+): { schema: RegistryFieldSchema[]; uiSchema: U } {
+    if (adapterKind !== 'google-gemini' || !Array.isArray(schema)) return { schema, uiSchema }
     const header = VERTEX_SHARED_REQUEST_TYPE_HEADER.toLowerCase()
-    // A registry may (incorrectly) define more than one field mapped to this
-    // header; batch is possible if any of them resolves to 'batch'.
-    return snapshot.schema.some((candidate) => {
-        if (candidate?.mapsTo?.target !== 'header') return false
-        if (candidate.mapsTo.path.toLowerCase() !== header) return false
-        const userValue = preset.userValues?.[candidate.key]
-        // Non-empty user value wins; otherwise the field default, then the
-        // snapshot defaults (buildPreparedRequest resolves in the same order).
-        const value = typeof userValue === 'string' && userValue.trim().length > 0
-            ? userValue
-            : candidate.default !== undefined
-                ? candidate.default
-                : snapshot.defaults?.[candidate.key]
-        return typeof value === 'string' && value.trim() === VERTEX_BATCH_SHARED_REQUEST_TYPE
-    })
+    const removedKeys = new Set<string>()
+    let changed = false
+    const next: RegistryFieldSchema[] = []
+    for (const field of schema) {
+        if (hasBatchOutputUriMapping(field)) {
+            removedKeys.add(field.key)
+            changed = true
+            continue
+        }
+        if (field?.mapsTo?.target === 'header' && typeof field.mapsTo.path === 'string'
+            && field.mapsTo.path.toLowerCase() === header
+            && ((Array.isArray(field.enum)
+                && field.enum.some((option) => option?.value === VERTEX_BATCH_SHARED_REQUEST_TYPE))
+                || field.default === VERTEX_BATCH_SHARED_REQUEST_TYPE)) {
+            changed = true
+            const stripped: RegistryFieldSchema = { ...field }
+            if (Array.isArray(field.enum)) {
+                stripped.enum = field.enum.filter((option) => option?.value !== VERTEX_BATCH_SHARED_REQUEST_TYPE)
+            }
+            if (stripped.default === VERTEX_BATCH_SHARED_REQUEST_TYPE) delete stripped.default
+            next.push(stripped)
+            continue
+        }
+        next.push(field)
+    }
+    if (!changed) return { schema, uiSchema }
+    const fields = uiSchema?.fields
+    const nextUi = Array.isArray(fields) && fields.some((field) => removedKeys.has(field?.key))
+        ? { ...uiSchema, fields: fields.filter((field) => !removedKeys.has(field?.key)) }
+        : uiSchema
+    return { schema: next, uiSchema: nextUi }
 }

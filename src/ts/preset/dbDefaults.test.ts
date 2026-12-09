@@ -474,5 +474,49 @@ describe('applyModelPresetDefaults batch tier upgrade', () => {
         expect(upgraded.profileSnapshot.schema.some((f: any) => f.key === 'batchOutputUri')).toBe(true)
         expect(preset.profileSnapshot.schema.some((f: any) => f.key === 'batchOutputUri')).toBe(false)
     })
-})
 
+    test('does not double-inject after healing a degenerate Vertex snapshot, and stays idempotent', () => {
+        const degenerate: any = {
+            id: 'healed',
+            sourceProfile: {
+                registryId: 'bundled', profileId: 'vertex-gemini-native:gemini-25-flash',
+                profileVersion: 1, providerBaseVersion: 1, fetchedAt: 0, profileUpdatedAt: 0,
+            },
+            profileSnapshot: {
+                profileId: 'vertex-gemini-native:gemini-25-flash',
+                schema: [{ key: 'sharedRequestType', type: 'string', label: 'x' }],
+                uiSchema: { groups: [], fields: [] },
+                auth: null,
+                endpoint: null,
+            },
+            userValues: { sharedRequestType: 'batch' },
+            createdAt: 0,
+            updatedAt: 0,
+        }
+        const nullEnum = vertexPreset({ id: 'null-enum' })
+        nullEnum.profileSnapshot.schema[1].enum = [null, { value: 'flex', label: 'Flex' }]
+        const nullOnlyEnum = anthropicPreset()
+        nullOnlyEnum.profileSnapshot.schema[0].enum = null
+        const db: any = { modelPresets: [null, degenerate, nullEnum, nullOnlyEnum] }
+
+        expect(() => applyModelPresetDefaults(db)).not.toThrow()
+
+        const healed = db.modelPresets.find((p: any) => p?.id === 'healed')
+        expect(healed.profileSnapshot.providerBaseId).toBe('vertex-gemini-native')
+        const shared = healed.profileSnapshot.schema.find((f: any) => f.key === 'sharedRequestType')
+        expect(shared.enum.filter((o: any) => o?.value === 'batch')).toHaveLength(1)
+        expect(healed.profileSnapshot.schema.filter((f: any) => f.key === 'batchOutputUri')).toHaveLength(1)
+        expect(healed.profileSnapshot.uiSchema.fields.filter((f: any) => f.key === 'batchOutputUri')).toHaveLength(1)
+        expect(healed.userValues.sharedRequestType).toBe('batch')
+
+        const upgradedNullEnum = db.modelPresets.find((p: any) => p?.id === 'null-enum')
+        expect(upgradedNullEnum.profileSnapshot.schema[1].enum.map((o: any) => o?.value)).toEqual([undefined, 'flex', 'batch'])
+        const untouched = db.modelPresets.find((p: any) => p?.id === 'anthropic-preset')
+        expect(untouched).toBe(nullOnlyEnum)
+
+        const before = [...db.modelPresets]
+        applyModelPresetDefaults(db)
+        expect(db.modelPresets).toHaveLength(before.length)
+        db.modelPresets.forEach((p: any, i: number) => expect(p).toBe(before[i]))
+    })
+})
