@@ -47,7 +47,7 @@ import {
     startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, clearStatus,
     type RequestKind,
 } from "src/ts/status/requestStatus";
-import type { ProviderBatchJob, ProviderRequestJob } from './providerJob';
+import type { ProviderBatchJob, ProviderJobResult, ProviderRequestJob } from './providerJob';
 import { decorateJob, resolveRequestJob } from './providerJob';
 import { DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS, anthropicBatchBaseUrl, anthropicBatchSubmitBody, previewAnthropicBatchRequest, submitAnthropicBatchJob } from './anthropicBatchJob';
 import { createBatchRequestLogger, emitBatchRequestLog, type BatchRequestLog } from './batchRequestLog';
@@ -177,15 +177,17 @@ function mapProviderJobResult(
         wait: async (options) => {
             const result = await job.wait({ ...options, deferSuccessStatus: true })
             if (result.type !== 'success') return result
+            let mapped: ProviderJobResult
             try {
-                const mapped = { type: 'success' as const, result: await mapSuccess(result.result) }
-                job.finishMappedResult?.(mapped)
-                return mapped
+                mapped = { type: 'success' as const, result: await mapSuccess(result.result) }
             } catch (e) {
-                const mapped = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
-                job.finishMappedResult?.(mapped)
-                return mapped
+                mapped = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
             }
+            // A Stop that lands while the after-replacers run wins: the send
+            // pipeline discards the answer, so the toast must end canceled.
+            if (options?.signal?.aborted) mapped = { type: 'canceled', result: 'Aborted' }
+            job.finishMappedResult?.(mapped)
+            return mapped
         },
     })
 }
