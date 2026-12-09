@@ -18,6 +18,7 @@ src/ts/process/request/anthropicBatchJob.test.ts
 src/ts/process/request/anthropicBatchStatusJob.ts
 src/ts/process/request/anthropicBatchStatusJob.test.ts
 src/ts/process/request/providerJob.ts
+src/ts/process/request/providerJob.test.ts
 src/ts/process/request/requestStatusText.ts
 src/ts/process/request/safeStatus.ts
 src/ts/preset/registry/anthropicBatchTier.ts
@@ -28,6 +29,7 @@ src/ts/plugins/apiV3/v3.svelte.ts
 # Vertex Gemini batch jobs for Model Preset (and batch plumbing shared with Anthropic)
 src/ts/process/request/batchRequestLog.ts
 src/ts/process/request/batchStatusJob.ts
+src/ts/process/request/batchStatusJob.test.ts
 src/ts/process/request/presetBatchToolLoop.ts
 src/ts/process/request/presetBatchToolLoop.test.ts
 src/ts/process/request/vertexGeminiBatchJob.ts
@@ -37,8 +39,16 @@ src/ts/process/request/requestJobPostProcess.test.ts
 src/ts/preset/registry/vertexBatchTier.ts
 src/ts/preset/registry/vertexBatchTier.test.ts
 src/ts/preset/adapter/googleGemini.ts
+src/ts/preset/adapter/googleGemini.test.ts
 src/ts/preset/adapter/vertexEndpoint.ts
 src/ts/preset/adapter/vertexEndpoint.test.ts
+
+# Batch-tier preset headers (case-insensitive merge, shared Vertex pre-check)
+# and custom-profile export without the synthetic Batch option
+src/ts/preset/adapter/buildRequest.ts
+src/ts/preset/adapter/buildRequest.test.ts
+src/ts/preset/customProfiles.ts
+src/ts/preset/customProfiles.test.ts
 
 # YAML prompt / chat interchange
 src/ts/yaml.ts
@@ -102,6 +112,7 @@ server/node/model-jobs.test.ts
 # prediction) and the client status observer
 server/node/batch-jobs.cjs
 server/node/model-batch-jobs.test.ts
+server/node/model-batch-jobs-paths.test.ts
 src/ts/process/request/serverBatchJob.ts
 src/ts/process/request/serverBatchJob.test.ts
 src/ts/preset/dbDefaults.ts
