@@ -49,7 +49,7 @@ import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
     startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, clearStatus, markPhase,
-    type RequestKind,
+    type RequestKind, type EndStatusUsage,
 } from "src/ts/status/requestStatus";
 import type { ProviderBatchJob, ProviderJobResult, ProviderRequestJob } from './providerJob';
 import { decorateJob, resolveRequestJob } from './providerJob';
@@ -719,6 +719,18 @@ setStatusTokenCounter(async (text) => {
 
 function safeStatus(fn: () => void): void {
     try { fn() } catch (e) { console.error('[ModelPreset] status publish failed', e) }
+}
+
+// Provider usage → status toast usage. Prompt/cached counts ride along so the
+// toast can show cache hits for every provider (implicit and explicit caching
+// alike), not just the explicit Gemini context cache.
+function toStatusUsage(usage: AdapterUsage | undefined): EndStatusUsage | undefined {
+    if (!usage) return undefined
+    return {
+        responseTokens: usage.completionTokens,
+        inputTokens: usage.promptTokens,
+        cachedTokens: usage.cachedTokens,
+    }
 }
 
 function toLogUsage(usage: AdapterUsage | undefined): RequestLogUsage | undefined {
@@ -1758,18 +1770,9 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                                 // generator → 'failed'; reclassify as 'aborted' so the
                                 // toast shows "Cancelled" rather than an error.
                                 const finalOutcome = outcome === 'failed' && abortSignal?.aborted ? 'aborted' : outcome
-                                // Confirmed cache hit (usageMetadata.cachedContentTokenCount
-                                // > 0) → savings badge on the status toast. Gated on the
-                                // cache context so behavior is unchanged with caching off.
-                                const cachedTokens = lastUsage?.cachedTokens ?? 0
-                                if (cache && cachedTokens > 0) {
-                                    addBadge(genId, { key: 'cache', text: language.requestStatus.cacheHit.replace('{n}', cachedTokens.toLocaleString()), tone: 'success' })
-                                }
                                 endStatus(genId, finalOutcome, {
                                     now: Date.now(),
-                                    usage: lastUsage?.completionTokens !== undefined
-                                        ? { responseTokens: lastUsage.completionTokens }
-                                        : undefined,
+                                    usage: toStatusUsage(lastUsage),
                                 })
                             })
                             logScope.setUsage(toLogUsage(lastUsage))
@@ -1797,16 +1800,9 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
         void logScope.close()
         if (reportStatus) {
             safeStatus(() => {
-                // Cache-hit badge: same rule as the streaming onFinish above.
-                const cachedTokens = response.usage?.cachedTokens ?? 0
-                if (cache && cachedTokens > 0) {
-                    addBadge(genId, { key: 'cache', text: language.requestStatus.cacheHit.replace('{n}', cachedTokens.toLocaleString()), tone: 'success' })
-                }
                 endStatus(genId, 'done', {
                     now: Date.now(),
-                    usage: response.usage?.completionTokens !== undefined
-                        ? { responseTokens: response.usage.completionTokens }
-                        : undefined,
+                    usage: toStatusUsage(response.usage),
                 })
             })
         }
