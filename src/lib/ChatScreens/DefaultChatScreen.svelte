@@ -15,7 +15,8 @@
     import { DBState } from 'src/ts/stores.svelte';
     import { getCharImage } from "../../ts/characters";
     import { chatProcessStage, doingChat, sendChat } from "../../ts/process/index.svelte";
-    import { chatGenKey, endGeneration, generationStates, registerAbort, stopGeneration } from "../../ts/process/generationState";
+    import { chatGenKey, endGeneration, generationStates, registerAbort, startGeneration, stopGeneration } from "../../ts/process/generationState";
+    import { runRecoveredReplyOutput, selectedChatHasRecoveredReply } from "../../ts/process/recoveredReply";
     import { claimPendingSend, clearPendingSend, markResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
     import { chatLoadFailures, ensureCurrentChatReady } from "../../ts/storage/chatStorage";
     import { sleep } from "../../ts/util";
@@ -719,6 +720,53 @@ import { isMobile } from 'src/ts/platform'
         if ($generationStates.has(chatGenKey(chatId))) return
         if (!takeResumable(chatId)) return
         setTimeout(() => { void resumeInterruptedSend(chatId) }, 0)
+    })
+
+    // A reply slotted in by model-job recovery runs the live output pipeline
+    // (editoutput, output trigger, plugin chat-output listeners, TTS) once its
+    // chat is open (recoveredReply.ts). It holds the chat's generation guard
+    // while it runs, then starts the auto-continue or trigger re-send it asks
+    // for like a resumed send. Revalidated a macrotask after the effect.
+    let recoveredReplyScheduled = false
+    async function runRecoveredReply(chatKey: string) {
+        recoveredReplyScheduled = false
+        if (currentChatGenKey() !== chatKey || $generationStates.has(chatKey)) return
+        if (!selectedChatHasRecoveredReply()) return
+        const guardId = v4()
+        startGeneration(chatKey, guardId)
+        let next: Awaited<ReturnType<typeof runRecoveredReplyOutput>> = { next: 'none' }
+        try {
+            next = await runRecoveredReplyOutput()
+        } catch (error) {
+            console.error('[RecoveredReply] output pipeline failed', error)
+        } finally {
+            endGeneration(chatKey, { generationId: guardId })
+        }
+        if (next.next === 'none') return
+        if (currentChatGenKey() !== chatKey || $generationStates.has(chatKey)) return
+        const abortController = new AbortController()
+        registerAbort(chatKey, abortController)
+        try {
+            await sendChat(-1, next.next === 'continue'
+                ? { signal: abortController.signal, continue: true, usedContinueTokens: next.usedContinueTokens }
+                : { signal: abortController.signal })
+        } catch (error) {
+            console.error(error)
+        }
+        if(endGeneration(chatKey, { controller: abortController })){
+            clearPendingSend(chatKey)
+        }
+    }
+
+    $effect(() => {
+        const char = DBState.db.characters[$selectedCharID]
+        const chat = char?.chats?.[char.chatPage]
+        const last = chat?.message?.[chat.message.length - 1]
+        if (!chat?.id || last?.role !== 'char' || last.recoveredOutputPending !== true) return
+        const chatKey = chatGenKey(chat.id)
+        if ($generationStates.has(chatKey) || recoveredReplyScheduled) return
+        recoveredReplyScheduled = true
+        setTimeout(() => { void runRecoveredReply(chatKey) }, 0)
     })
 
     function abortChat(){

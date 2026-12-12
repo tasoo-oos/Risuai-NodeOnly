@@ -57,7 +57,8 @@ function findMessageIndexByChatId(chat: Chat, chatId?: string){
     return chat.message.findIndex((message) => message.chatId === chatId)
 }
 
-async function runChatOutputListeners(char: any, chat: any, characterIndex: number, chatIndex: number, messageIndex: number){
+// Exported for the recovered-reply output pipeline (recoveredReply.ts).
+export async function runChatOutputListeners(char: any, chat: any, characterIndex: number, chatIndex: number, messageIndex: number){
     if(pluginV2.chatOutput.size === 0){
         return
     }
