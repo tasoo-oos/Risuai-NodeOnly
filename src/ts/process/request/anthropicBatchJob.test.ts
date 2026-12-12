@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { prepareAnthropicChatRequest, type AdapterPreparedRequest } from 'src/ts/preset/adapter'
 import type { ModelPreset } from 'src/ts/preset/types'
 
@@ -12,6 +12,7 @@ vi.mock('src/ts/requestLog', async (importOriginal) => ({
 }))
 
 const {
+    ANTHROPIC_BATCH_TRANSIENT_FAILURE_WINDOW_MS,
     AnthropicBatchJob, anthropicBatchBaseUrl, createAnthropicBatchRequestLogger, previewAnthropicBatchRequest, submitAnthropicBatchJob,
 } = await import('./anthropicBatchJob')
 type AnthropicBatchRequestLog = import('./anthropicBatchJob').AnthropicBatchRequestLog
@@ -705,6 +706,343 @@ describe('Anthropic preset batch jobs', () => {
             customId: 'custom-1',
         })
         expect(missingId).toEqual({ ok: false, error: 'No batch id returned from Anthropic batch request' })
+    })
+})
+
+function brokenBodyResponse(): Response {
+    return new Response(new ReadableStream({
+        start(controller) {
+            controller.error(new TypeError('network reset'))
+        },
+    }))
+}
+
+describe('Anthropic batch transient failures', () => {
+    beforeEach(() => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+    })
+    afterEach(() => vi.restoreAllMocks())
+
+    function clockJob(fetchImpl: typeof fetch, extra: { onRequestLog?: (entry: AnthropicBatchRequestLog) => void; step?: (ms: number) => number } = {}) {
+        const clock = { now: 0 }
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, {
+            now: () => clock.now,
+            sleep: async (ms) => { clock.now += extra.step ? extra.step(ms) : ms },
+            onRequestLog: extra.onRequestLog,
+        })
+        return { job, clock }
+    }
+
+    test.each([
+        ['a network error', () => { throw new TypeError('Failed to fetch') }],
+        ['503', () => textResponse('unavailable', 503)],
+        ['529 overloaded', () => textResponse('{"type":"overloaded_error"}', 529)],
+        ['429', () => textResponse('slow down', 429)],
+        ['408', () => textResponse('timeout', 408)],
+        ['a body cut off mid-read', () => brokenBodyResponse()],
+    ])('retries a status poll after %s', async (_case, failure) => {
+        let polls = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) return textResponse(successJsonl('Recovered'))
+            polls += 1
+            if (polls === 1) return failure()
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const { job } = clockJob(fetchImpl)
+        expect(await job.wait()).toEqual({ type: 'success', result: 'Recovered' })
+        expect(polls).toBe(2)
+    })
+
+    test.each([
+        ['a network error', () => { throw new TypeError('Failed to fetch') }],
+        ['502', () => textResponse('bad gateway', 502)],
+        ['a body cut off mid-download', () => brokenBodyResponse()],
+    ])('retries the results read after %s without re-polling status', async (_case, failure) => {
+        let polls = 0
+        let reads = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) {
+                reads += 1
+                if (reads === 1) return failure()
+                return textResponse(successJsonl('Recovered results'))
+            }
+            polls += 1
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const { job } = clockJob(fetchImpl)
+        expect(await job.wait()).toEqual({ type: 'success', result: 'Recovered results' })
+        expect(reads).toBe(2)
+        expect(polls).toBe(1)
+    })
+
+    test('a non-transient results error fails at once with the response text', async () => {
+        const logs: AnthropicBatchRequestLog[] = []
+        let reads = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) {
+                reads += 1
+                return textResponse('{"error":"results gone"}', 404)
+            }
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const statuses: string[] = []
+        const { job } = clockJob(fetchImpl, { onRequestLog: (entry) => logs.push(entry) })
+        const result = await job.wait({ onStatus: (status) => statuses.push(status.state) })
+        expect(result).toEqual({ type: 'fail', result: '{"error":"results gone"}' })
+        expect(reads).toBe(1)
+        expect(statuses).toEqual(['failed'])
+        expect(logs[0]).toMatchObject({
+            url: 'https://api.anthropic.com/v1/messages/batches/batch_123/results',
+            status: 404,
+            success: false,
+        })
+    })
+
+    test('a sustained outage fails after the window and reports failed', async () => {
+        let polls = 0
+        const { fetchImpl } = captureFetch(() => {
+            polls += 1
+            throw new TypeError('Failed to fetch')
+        })
+        const statuses: string[] = []
+        const { job, clock } = clockJob(fetchImpl)
+        const result = await job.wait({ onStatus: (status) => statuses.push(status.state) })
+        expect(result).toEqual({ type: 'fail', result: 'Failed to fetch' })
+        expect(job.getStatus()).toEqual({ state: 'failed', message: 'Failed to fetch' })
+        expect(statuses).toEqual(['failed'])
+        expect(clock.now).toBeGreaterThanOrEqual(ANTHROPIC_BATCH_TRANSIENT_FAILURE_WINDOW_MS)
+        expect(polls).toBeGreaterThan(100)
+    })
+
+    test('a suspension between failed polls does not count as outage', async () => {
+        // Every sleep spans a 30-minute screen lock; three failed polls span
+        // 90 minutes of wall clock.
+        let polls = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) return textResponse(successJsonl('After resume'))
+            polls += 1
+            if (polls <= 3) throw new TypeError('Failed to fetch')
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const { job } = clockJob(fetchImpl, { step: () => 30 * 60 * 1000 })
+        expect(await job.wait()).toEqual({ type: 'success', result: 'After resume' })
+    })
+
+    test('slow failing polls give up after about ten minutes, not hours', async () => {
+        const clock = { now: 0 }
+        const { fetchImpl } = captureFetch(() => {
+            clock.now += 60_000
+            throw new TypeError('proxy timeout')
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, {
+            now: () => clock.now,
+            sleep: async (ms) => { clock.now += ms },
+        })
+        expect(await job.wait()).toEqual({ type: 'fail', result: 'proxy timeout' })
+        expect(clock.now).toBeGreaterThan(ANTHROPIC_BATCH_TRANSIENT_FAILURE_WINDOW_MS)
+        expect(clock.now).toBeLessThan(ANTHROPIC_BATCH_TRANSIENT_FAILURE_WINDOW_MS + 3 * 60_000)
+    })
+
+    test('after a cancel, an offline job gives up as canceled instead of spinning', async () => {
+        const controller = new AbortController()
+        controller.abort()
+        const logs: AnthropicBatchRequestLog[] = []
+        const { fetchImpl } = captureFetch(() => { throw new TypeError('Failed to fetch') })
+        const { job, clock } = clockJob(fetchImpl, { onRequestLog: (entry) => logs.push(entry) })
+        const result = await job.wait({ signal: controller.signal })
+        expect(result).toEqual({ type: 'canceled', result: 'Anthropic batch canceled' })
+        expect(job.getStatus().state).toBe('canceled')
+        expect(clock.now).toBeGreaterThanOrEqual(ANTHROPIC_BATCH_TRANSIENT_FAILURE_WINDOW_MS)
+        expect(clock.now).toBeLessThan(ANTHROPIC_BATCH_TRANSIENT_FAILURE_WINDOW_MS + 60_000)
+        expect(logs[0]).toMatchObject({ success: false, aborted: true })
+    })
+
+    test('records the body of a 200 status poll that is not valid JSON', async () => {
+        const logs: AnthropicBatchRequestLog[] = []
+        const { fetchImpl } = captureFetch(() => textResponse('<html>login</html>'))
+        const { job } = clockJob(fetchImpl, { onRequestLog: (entry) => logs.push(entry) })
+        expect(await job.wait()).toEqual({ type: 'fail', result: 'Invalid Anthropic batch status response' })
+        expect(logs[0]).toMatchObject({ status: 200, responseBody: '<html>login</html>' })
+    })
+
+    test('a recovered transient error is not logged as the final response', async () => {
+        const logs: AnthropicBatchRequestLog[] = []
+        let polls = 0
+        let clock = 0
+        const { fetchImpl } = captureFetch(() => {
+            polls += 1
+            return polls === 1 ? textResponse('overloaded', 529) : jsonResponse({ processing_status: 'in_progress' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, {
+            timeoutMs: 60_000,
+            now: () => clock,
+            sleep: async (ms) => { clock += ms },
+            onRequestLog: (entry) => logs.push(entry),
+        })
+        expect(await job.wait()).toEqual({ type: 'fail', result: 'Anthropic batch request timed out' })
+        expect(logs[0].status).toBeUndefined()
+        expect(logs[0].responseBody).toBeUndefined()
+    })
+
+    test('a 401 status poll fails at once', async () => {
+        const { fetchImpl, calls } = captureFetch(() => textResponse('invalid x-api-key', 401))
+        const { job } = clockJob(fetchImpl)
+        expect(await job.wait()).toEqual({ type: 'fail', result: 'invalid x-api-key' })
+        expect(calls).toHaveLength(1)
+    })
+
+    test('picks the result line for this request by custom_id', async () => {
+        const other = JSON.stringify({
+            custom_id: 'someone-else',
+            result: { type: 'errored', error: { error: { message: 'not mine' } } },
+        })
+        const mine = JSON.stringify({
+            custom_id: 'custom-1',
+            result: { type: 'succeeded', message: { content: [{ type: 'text', text: 'mine' }], stop_reason: 'end_turn' } },
+        })
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) return textResponse(`${other}\n${mine}\n`)
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const { job } = clockJob(fetchImpl)
+        expect(await job.wait()).toEqual({ type: 'success', result: 'mine' })
+    })
+})
+
+describe('Anthropic batch cancel', () => {
+    beforeEach(() => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+    })
+    afterEach(() => vi.restoreAllMocks())
+
+    test('an undelivered cancel is retried on a later poll tick', async () => {
+        let cancels = 0
+        let polls = 0
+        const sleeps: number[] = []
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/cancel')) {
+                cancels += 1
+                return cancels === 1 ? textResponse('overloaded', 529) : jsonResponse({ processing_status: 'canceling' })
+            }
+            if (call.url.endsWith('/results')) return textResponse(canceledJsonl())
+            polls += 1
+            return jsonResponse({ processing_status: polls < 4 ? 'canceling' : 'ended' })
+        })
+        const controller = new AbortController()
+        controller.abort()
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, {
+            sleep: async (ms) => { sleeps.push(ms) },
+        })
+        const result = await job.wait({ signal: controller.signal })
+        expect(result).toEqual({ type: 'canceled', result: 'Anthropic batch canceled' })
+        // First attempt fails, the retry after a sleep is delivered, and no
+        // more cancels are sent after that.
+        expect(cancels).toBe(2)
+    })
+
+    test.each([400, 404, 409])('a %s cancel response counts as delivered', async (status) => {
+        let cancels = 0
+        let polls = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/cancel')) {
+                cancels += 1
+                return textResponse('already ended', status)
+            }
+            if (call.url.endsWith('/results')) return textResponse(canceledJsonl())
+            polls += 1
+            return jsonResponse({ processing_status: polls < 3 ? 'canceling' : 'ended' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        await job.cancel()
+        await job.wait()
+        expect(cancels).toBe(1)
+    })
+
+    test('concurrent cancel() calls share one request', async () => {
+        let cancels = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/cancel')) cancels += 1
+            return jsonResponse({ processing_status: 'canceling' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        await Promise.all([job.cancel(), job.cancel()])
+        await job.cancel()
+        expect(cancels).toBe(1)
+        expect(job.getStatus().state).toBe('cancel-requested')
+    })
+
+    test('cancel() after wait() settled is a no-op', async () => {
+        const { fetchImpl, calls } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) return textResponse(successJsonl('Finished'))
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        await job.wait()
+        await job.cancel()
+        expect(calls.some((call) => call.url.endsWith('/cancel'))).toBe(false)
+        expect(job.getStatus()).toEqual({ state: 'succeeded', message: 'Anthropic batch completed' })
+    })
+
+    test('a pre-aborted signal reports cancel-requested to onStatus', async () => {
+        const controller = new AbortController()
+        controller.abort()
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/cancel')) return jsonResponse({ processing_status: 'canceling' })
+            if (call.url.endsWith('/results')) return textResponse(canceledJsonl())
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const statuses: string[] = []
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        await job.wait({ signal: controller.signal, onStatus: (status) => statuses.push(status.state) })
+        expect(statuses[0]).toBe('cancel-requested')
+        expect(statuses.at(-1)).toBe('canceled')
+    })
+
+    test('an abort during a status read switches to the cancel path', async () => {
+        const controller = new AbortController()
+        let polls = 0
+        const { fetchImpl, calls } = captureFetch((call) => {
+            if (call.url.endsWith('/cancel')) return jsonResponse({ processing_status: 'canceling' })
+            if (call.url.endsWith('/results')) return textResponse(canceledJsonl())
+            polls += 1
+            if (polls === 1) {
+                controller.abort()
+                throw new DOMException('The operation was aborted.', 'AbortError')
+            }
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        const result = await job.wait({ signal: controller.signal })
+        expect(result).toEqual({ type: 'canceled', result: 'Anthropic batch canceled' })
+        expect(calls.filter((call) => call.url.endsWith('/cancel'))).toHaveLength(1)
+        // The retried status read no longer carries the aborted signal.
+        expect(calls.filter((call) => !call.url.endsWith('/cancel')).at(1)?.signal).toBeNull()
+    })
+
+    test('a throwing status listener does not fail the batch', async () => {
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) return textResponse(successJsonl('Fine'))
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        const result = await job.wait({ onStatus: () => { throw new Error('listener down') } })
+        expect(result).toEqual({ type: 'success', result: 'Fine' })
+    })
+
+    test('concurrent waits share one poll loop', async () => {
+        let polls = 0
+        const { fetchImpl } = captureFetch((call) => {
+            if (call.url.endsWith('/results')) return textResponse(successJsonl('Shared'))
+            polls += 1
+            return jsonResponse({ processing_status: 'ended' })
+        })
+        const job = new AnthropicBatchJob('custom-1', prepared(), 'batch_123', fetchImpl, { sleep: async () => {} })
+        const [a, b] = await Promise.all([job.wait(), job.waitForResponse()])
+        expect(a).toEqual({ type: 'success', result: 'Shared' })
+        expect(b.type).toBe('success')
+        expect(polls).toBe(1)
     })
 })
 

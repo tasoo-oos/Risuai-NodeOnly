@@ -32,6 +32,11 @@ const DEFAULT_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const GOOGLE_TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const JOB_NAME_RE = /^projects\/([A-Za-z0-9._-]+)\/locations\/([A-Za-z0-9._-]+)\/batchPredictionJobs\/([A-Za-z0-9._-]+)$/;
 const PREDICTIONS_FILE_RE = /^predictions.*\.jsonl$/;
+// The batch id is interpolated into every later poll/results/cancel URL, all
+// sent with the x-api-key. encodeURIComponent leaves '.' and '..' intact, and
+// fetch() would resolve those as dot segments, so only an opaque id token is
+// accepted (Anthropic ids look like `msgbatch_01Hk...`).
+const ANTHROPIC_BATCH_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
 
 class BatchRequestError extends Error {
     constructor(message, options = {}) {
@@ -115,7 +120,9 @@ function httpError(url, response, text) {
     });
 }
 
-function parseJson(text, url) {
+// `log` is the request log of the exchange that produced `text`, so a parse
+// failure still records the status/body it choked on.
+function parseJson(text, url, log) {
     try {
         return JSON.parse(text);
     } catch {
@@ -123,6 +130,7 @@ function parseJson(text, url) {
             transient: false,
             url,
             body: text,
+            log,
         });
     }
 }
@@ -167,8 +175,8 @@ function createAnthropicBatchAdapter(config) {
                 error.log = log;
                 throw error;
             }
-            const payload = parseJson(result.text, batchBase);
-            if (!isRecord(payload) || typeof payload.id !== 'string' || payload.id.length === 0) {
+            const payload = parseJson(result.text, batchBase, log);
+            if (!isRecord(payload) || typeof payload.id !== 'string' || !ANTHROPIC_BATCH_ID_RE.test(payload.id)) {
                 throw new BatchRequestError('No batch id returned from Anthropic batch request', {
                     transient: false,
                     url: batchBase,
@@ -190,7 +198,7 @@ function createAnthropicBatchAdapter(config) {
             const url = statusUrl(ref);
             const result = await request(fetchImpl, url, { method: 'GET', headers });
             if (!result.response.ok) throw httpError(url, result.response, result.text);
-            const payload = parseJson(result.text, url);
+            const payload = parseJson(result.text, url, result.log);
             if (!isRecord(payload) || typeof payload.processing_status !== 'string') {
                 throw new BatchRequestError('Invalid Anthropic batch status response', {
                     transient: false,
@@ -360,15 +368,20 @@ function predictionRowError(record) {
     const status = record.status;
     if (typeof status === 'string') {
         if (status.trim().length > 0) {
+            let parsed;
             try {
-                const parsed = JSON.parse(status);
-                if (isRecord(parsed) && typeof parsed.message === 'string') {
-                    const code = parsed.code;
-                    return `Vertex batch request failed: ${cleanRowErrorMessage(parsed.message)}`
-                        + (typeof code === 'number' ? ` (code ${code})` : '');
-                }
+                parsed = JSON.parse(status);
             } catch { /* raw status text */ }
-            return truncate(status, 2000);
+            if (!isRecord(parsed)) return truncate(status, 2000);
+            const code = parsed.code;
+            const message = typeof parsed.message === 'string' ? parsed.message : '';
+            if (message.trim().length > 0) {
+                return `Vertex batch request failed: ${cleanRowErrorMessage(message)}`
+                    + (typeof code === 'number' ? ` (code ${code})` : '');
+            }
+            // A google.rpc.Status of code 0 (OK) with no message, e.g.
+            // '{"code":0}', is not a failure; fall through to `error`.
+            if (typeof code === 'number' && code !== 0) return truncate(status, 2000);
         }
     } else if (isRecord(status)) {
         const code = status.code;
@@ -489,7 +502,7 @@ function createVertexBatchAdapter(config) {
                 error.log = log;
                 throw error;
             }
-            const payload = parseJson(created.text, jobsUrl);
+            const payload = parseJson(created.text, jobsUrl, log);
             const jobName = isRecord(payload) && typeof payload.name === 'string' ? payload.name : '';
             if (!isValidVertexJobName(jobName)) {
                 throw new BatchRequestError('No valid job name returned from Vertex batch request', {
@@ -507,7 +520,7 @@ function createVertexBatchAdapter(config) {
             const headers = await authHeaders();
             const result = await vertexRequest(url, { method: 'GET', headers });
             if (!result.response.ok) throw httpError(url, result.response, result.text);
-            const payload = parseJson(result.text, url);
+            const payload = parseJson(result.text, url, result.log);
             if (!isRecord(payload)) {
                 throw new BatchRequestError('Invalid Vertex batch job response', {
                     transient: false,
@@ -569,7 +582,7 @@ function createVertexBatchAdapter(config) {
                 const headers = await authHeaders();
                 const listed = await vertexRequest(url, { method: 'GET', headers });
                 if (!listed.response.ok) throw httpError(url, listed.response, listed.text);
-                const listPayload = parseJson(listed.text, url);
+                const listPayload = parseJson(listed.text, url, listed.log);
                 const items = isRecord(listPayload) && Array.isArray(listPayload.items) ? listPayload.items : [];
                 for (const item of items) {
                     if (!isRecord(item) || typeof item.name !== 'string') continue;
@@ -726,7 +739,16 @@ function createGoogleTokenProvider(config) {
                 status: error.status,
             });
         }
-        const payloadJson = parseJson(result.text, serviceAccount.tokenUri);
+        // Not parseJson(): its error keeps the raw body, and a malformed token
+        // response may still contain an access token.
+        let payloadJson;
+        try {
+            payloadJson = JSON.parse(result.text);
+        } catch {
+            throw new BatchRequestError('Google OAuth token response is not valid JSON', {
+                transient: false,
+            });
+        }
         if (!isRecord(payloadJson) || typeof payloadJson.access_token !== 'string'
             || payloadJson.access_token.length === 0) {
             throw new BatchRequestError('Google OAuth token response is missing access_token', {

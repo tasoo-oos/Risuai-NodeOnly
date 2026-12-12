@@ -15,6 +15,7 @@ import {
 import { ModelPresetAdapterError } from 'src/ts/preset/adapter/error'
 import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
 import { resolveAdapterCredential } from 'src/ts/preset/adapter/resolveCredential'
+import { getDefaultServiceAccountTokenCache } from 'src/ts/preset/adapter/googleServiceAccount/cache'
 import {
     vertexBatchEndpointFromChatUrl,
     vertexBatchModelPath,
@@ -125,17 +126,22 @@ export function gcsUri(bucket: string, path: string): string {
     return clean.length > 0 ? `gs://${bucket}/${clean}` : `gs://${bucket}`
 }
 
-export type VertexBatchAuthHeaders = () => Promise<Record<string, string>>
+export type VertexBatchAuthHeaders = (() => Promise<Record<string, string>>) & {
+    /** Drop a cached token Google rejected (HTTP 401), so the retry gets a new one. */
+    invalidate?: () => void
+}
 
 /**
  * Fresh bearer token per call: the token cache refreshes shortly before expiry,
- * so long polling runs keep working past the ~1 h access-token lifetime.
+ * so long polling runs keep working past the ~1 h access-token lifetime. A
+ * 401 invalidates the cache (a revoked or clock-skewed token would otherwise
+ * be reused until its nominal expiry).
  */
 export function createVertexBatchAuthHeaders(
     preset: ModelPreset,
     credential: AdapterCredential | undefined,
 ): VertexBatchAuthHeaders {
-    return async () => {
+    const headers: VertexBatchAuthHeaders = async () => {
         if (preset.profileSnapshot.auth.kind !== 'google-service-account') {
             throw new ModelPresetAdapterError(
                 'auth',
@@ -153,6 +159,10 @@ export function createVertexBatchAuthHeaders(
         }
         return { Authorization: `Bearer ${token}` }
     }
+    // resolveAdapterCredential uses the default token cache. It has no
+    // per-token eviction, so clear it: the next call exchanges a new token.
+    headers.invalidate = () => getDefaultServiceAccountTokenCache().clear()
+    return headers
 }
 
 export interface VertexGeminiBatchTarget {
@@ -298,6 +308,17 @@ function errorText(error: unknown): string {
 
 function isAbortError(error: unknown): boolean {
     return error instanceof Error && error.name === 'AbortError'
+}
+
+// 401 means Google rejected the cached access token (revoked, clock skew);
+// drop it so the next call exchanges a fresh one.
+function invalidateRejectedToken(authHeaders: VertexBatchAuthHeaders, status: number): void {
+    if (status !== 401) return
+    try {
+        authHeaders.invalidate?.()
+    } catch (e) {
+        console.error('[ModelPreset] Vertex batch token invalidation failed', e)
+    }
 }
 
 function isTransientStatus(status: number): boolean {
@@ -524,6 +545,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
             if (response.ok || response.status === 400 || response.status === 404 || response.status === 409) {
                 this.cancelDelivered = true
             }
+            this.invalidateRejectedToken(response.status)
         } catch (e) {
             console.error('[ModelPreset] Vertex batch cancel failed', e)
         }
@@ -668,6 +690,12 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
         }
     }
 
+    // 401 is retried as transient (an expired token); make sure the retry
+    // does not reuse the token Google just rejected.
+    private invalidateRejectedToken(status: number): void {
+        invalidateRejectedToken(this.authHeaders, status)
+    }
+
     private jobTimedOut(): boolean {
         return this.now() - this.submittedAt > this.timeoutMs
     }
@@ -766,6 +794,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
                         signal: this.cancelRequested ? undefined : options.signal ?? undefined,
                     })
                     if (!response.ok) {
+                        this.invalidateRejectedToken(response.status)
                         const body = await nonOkResponseText(response)
                         this.recordResponse(url, response, body)
                         return {
@@ -996,6 +1025,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
                     signal: this.cancelRequested || this.remoteTerminal ? undefined : options.signal ?? undefined,
                 })
                 if (!response.ok) {
+                    this.invalidateRejectedToken(response.status)
                     const body = await nonOkResponseText(response)
                     this.recordResponse(url, response, body)
                     return {
@@ -1059,6 +1089,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
                 signal: this.cancelRequested || this.remoteTerminal ? undefined : options.signal ?? undefined,
             })
             if (!response.ok) {
+                this.invalidateRejectedToken(response.status)
                 const body = await nonOkResponseText(response)
                 this.recordResponse(url, response, body)
                 return {
@@ -1125,17 +1156,25 @@ function predictionRowError(record: Record<string, unknown>): string | undefined
         if (status.trim().length === 0) {
             // No row error; fall through to `error`.
         } else {
+            let parsed: unknown
             try {
-                const parsed: unknown = JSON.parse(status)
-                if (isRecord(parsed) && typeof parsed.message === 'string') {
-                    const code = parsed.code
-                    return `Vertex batch request failed: ${cleanRowErrorMessage(parsed.message)}`
-                        + (typeof code === 'number' ? ` (code ${code})` : '')
-                }
+                parsed = JSON.parse(status)
             } catch {
                 // Not JSON: use the raw status text below.
             }
-            return truncate(status, 2000)
+            const code = isRecord(parsed) ? parsed.code : undefined
+            const message = isRecord(parsed) && typeof parsed.message === 'string' ? parsed.message : ''
+            if (isRecord(parsed) && message.trim().length > 0) {
+                return `Vertex batch request failed: ${cleanRowErrorMessage(message)}`
+                    + (typeof code === 'number' ? ` (code ${code})` : '')
+            }
+            // gRPC OK ('{"code":0}', '{"code":0,"message":""}') is no row
+            // error, as in the object branch; fall through to `error`. Any
+            // other status keeps its raw text.
+            const grpcOk = isRecord(parsed)
+                && (code === 0 || code === undefined)
+                && Object.keys(parsed).every((key) => key === 'code' || key === 'message')
+            if (!grpcOk) return truncate(status, 2000)
         }
     } else if (isRecord(status)) {
         const code = status.code
@@ -1256,6 +1295,7 @@ export async function submitVertexGeminiBatchJob(
         logSubmit({ url: uploadUrl, headers: uploadHeaders, success: false, error, aborted: isAbortError(e) })
         return { ok: false, error }
     }
+    invalidateRejectedToken(options.authHeaders, uploadResponse.status)
     const uploadBody = await safeResponseText(uploadResponse)
     if (!uploadResponse.ok) {
         const error = uploadBody.trim().length > 0
@@ -1299,6 +1339,7 @@ export async function submitVertexGeminiBatchJob(
         })
         return { ok: false, error }
     }
+    invalidateRejectedToken(options.authHeaders, createResponse.status)
     const createResponseBody = await safeResponseText(createResponse)
     const createResponseType = createResponse.headers.get('content-type') ?? undefined
     if (!createResponse.ok) {
