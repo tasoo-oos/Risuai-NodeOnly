@@ -36,6 +36,7 @@ import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
 import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
+import { withBodyInterceptors } from "./bodyInterceptors";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
@@ -797,7 +798,9 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // scope: it rides proxiedFetch directly, and admitting it would let a
     // cachedContents call land where the chat request's usage belongs.
     if (useServerJob) logScope.setRoute('job')
-    const fetchImpl = logScope.wrap(transportFetch)
+    // Body interceptors run outside the log scope so the log records the body
+    // actually sent, as fetchNative's onRealBody does on the classic path.
+    const fetchImpl = withBodyInterceptors(logScope.wrap(transportFetch), `preset_${kind}`)
 
     // Vision gate: send attached images when the adapter implements image wire AND
     // either the profile declares the 'vision' capability OR the user opted in via
