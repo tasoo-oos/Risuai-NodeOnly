@@ -100,6 +100,83 @@ function extractProjectIdFromServiceAccount(serviceAccountJson: unknown): string
     return undefined
 }
 
+/**
+ * Vertex AI batch prediction endpoint derived from a prepared Gemini chat URL.
+ * `apiRoot` keeps an optional gateway path prefix (static endpointUrl) and the
+ * `/v1` (or `/v1beta1`) segment; `parent` is the project/location resource that
+ * batchPredictionJobs is created under.
+ */
+export interface VertexBatchEndpoint {
+    apiRoot: string
+    parent: string
+    jobsUrl: string
+}
+
+// Requires the publisher/models segment so a generic Google URL (or an AI
+// Studio URL) can never be mistaken for a Vertex native Gemini endpoint.
+const VERTEX_BATCH_ENDPOINT_RE =
+    /^(https:\/\/[^/?#]+(?:\/[^?#]*?)?\/v1(?:beta1)?)\/(projects\/([^/?#]+)\/locations\/([^/?#]+))\/publishers\/google\/models(?:[/:]|$)/
+
+// Project segments may contain '.' (project ids can), but never '..'; locations
+// are the same shape the online URL builder accepts.
+const PROJECT_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9.:-]*$/
+const BATCH_MODEL_ID_REJECT = /[/?#\\:%\s\x00-\x1f\x7f]/
+
+export function vertexBatchEndpointFromChatUrl(chatUrl: string): VertexBatchEndpoint {
+    if (typeof chatUrl !== 'string' || hasUnsafeBatchChatUrl(chatUrl)) {
+        throw invalid(BATCH_ENDPOINT_MESSAGE)
+    }
+    const match = VERTEX_BATCH_ENDPOINT_RE.exec(chatUrl)
+    if (!match) throw invalid(BATCH_ENDPOINT_MESSAGE)
+    const project = match[3]
+    const location = match[4]
+    if (!PROJECT_SEGMENT_RE.test(project) || project.includes('..')
+        || !ALLOWED.test(location) || isDotSegment(project) || isDotSegment(location)) {
+        throw invalid(BATCH_ENDPOINT_MESSAGE)
+    }
+    const apiRoot = match[1]
+    const parent = match[2]
+    return {
+        apiRoot,
+        parent,
+        jobsUrl: `${apiRoot}/${parent}/batchPredictionJobs`,
+    }
+}
+
+// Backslashes and percent-encoding are normalized by the WHATWG URL parser
+// before fetch() sends the request, so a '..' hidden behind them could escape
+// the apiRoot path (and carry the Bearer token elsewhere). Whitespace/control
+// characters and userinfo in the authority are rejected for the same reason.
+function hasUnsafeBatchChatUrl(chatUrl: string): boolean {
+    if (/[\\%]/.test(chatUrl)) return true
+    if (/[\s\x00-\x1f\x7f]/.test(chatUrl)) return true
+    const withoutScheme = chatUrl.replace(/^https:\/\//, '')
+    const authority = withoutScheme.split(/[/?#]/)[0]
+    if (authority.includes('@')) return true
+    const path = chatUrl.replace(/^https:\/\/[^/?#]+/, '').split(/[?#]/)[0]
+    return path.split('/').some(isDotSegment)
+}
+
+const BATCH_ENDPOINT_MESSAGE =
+    'Vertex batch needs a Vertex AI Gemini endpoint (…/v1/projects/PROJECT/locations/LOCATION/publishers/google/models)'
+
+export function vertexBatchModelPath(modelId: string): string {
+    if (typeof modelId !== 'string' || modelId.trim().length === 0 || isDotSegment(modelId)) {
+        throw invalid('Vertex batch needs a Gemini model id')
+    }
+    // Builds the BatchPredictionJob.model resource name
+    // (publishers/google/models/{id}), not a URL; reject characters that could
+    // make the provider parse a different resource.
+    if (BATCH_MODEL_ID_REJECT.test(modelId)) {
+        throw invalid(`Vertex batch model id '${modelId}' contains invalid characters`)
+    }
+    return `publishers/google/models/${modelId}`
+}
+
+function isDotSegment(segment: string): boolean {
+    return segment === '.' || segment === '..'
+}
+
 const ALLOWED = /^[a-z0-9][a-z0-9-]*$/iu
 
 function sanitize(value: string, field: string): string {

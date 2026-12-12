@@ -8,12 +8,13 @@ import { recordRequestLog } from 'src/ts/requestLog'
 import { language } from 'src/lang'
 import { chatGenKey, endGeneration, generationStates, registerAbort, startGeneration } from 'src/ts/process/generationState'
 import { getGenerationModelString } from 'src/ts/process/models/modelString'
-import { clearStatus, endStatus, startStatus } from 'src/ts/status/requestStatus'
+import { addBadge, clearStatus, endStatus, startStatus } from 'src/ts/status/requestStatus'
 import { pluginV2 } from 'src/ts/plugins/plugins.svelte'
 import { risuEscape } from 'src/ts/parser/escape'
 import { authHeader } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
 import { parseSseStream } from 'src/ts/preset/adapter/sse'
+import { requestStatusText } from './requestStatusText'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
@@ -75,14 +76,39 @@ export interface ModelJobRecord {
     status: 'running' | 'done' | 'failed' | 'aborted'
     upstreamStatus?: number | null
     error?: string
+    /** Another client already collected this terminal job. */
+    claimed?: boolean
+    /** 'batch' = a provider batch run by the server (Anthropic/Vertex). */
+    jobType?: 'relay' | 'batch'
+    batchProvider?: string
+    batchState?: string
+    batchMessage?: string
+    batchCancelRequested?: boolean
+    /** Provider-timeout deadline (ms epoch) recorded by the server. */
+    batchDeadlineAt?: number
+    batchResult?: {
+        url?: string
+        status?: number
+        responseType?: string
+        durationMs?: number
+        aborted?: boolean
+        error?: string
+    }
 }
 
-// Poll cadence for reattached running jobs: light backoff from 3s to 15s.
-// The deadline outlives the server's max upstream timeout (1h) so we never
-// abandon a job the server still considers live.
-export const JOB_POLL_INITIAL_MS = 3000
-export const JOB_POLL_MAX_MS = 15000
+// Poll cadence for reattached running jobs: CONSTANT (no backoff). A status
+// blip or a long batch must not stretch the interval unpredictably; the server
+// endpoint is cheap and the deadline below bounds the loop.
+export const JOB_POLL_INTERVAL_MS = 5000
+// Kept as aliases for tests/callers from the backoff era; all three are the
+// same constant now.
+export const JOB_POLL_INITIAL_MS = JOB_POLL_INTERVAL_MS
+export const JOB_POLL_MAX_MS = JOB_POLL_INTERVAL_MS
+// Relay jobs: the deadline outlives the server's max upstream timeout (1h) so
+// we never abandon a job the server still considers live. Batch jobs use the
+// server-recorded provider deadline instead (they can run for days).
 export const JOB_POLL_DEADLINE_MS = 65 * 60 * 1000
+const BATCH_POLL_GRACE_MS = 5 * 60 * 1000
 
 function statusEnabled(): boolean {
     try {
@@ -504,6 +530,15 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
         diag(`recover ${job.id.slice(0, 8)}: live send owns chat -> skipped`)
         return
     }
+    // A batch that completed after Stop is discarded by default. The server
+    // normally finalizes it as aborted, but a cancel racing the result read
+    // can still leave a done row; never slot that answer in.
+    if (job.jobType === 'batch' && job.batchCancelRequested === true) {
+        diag(`recover ${job.id.slice(0, 8)}: canceled batch -> discarded`)
+        await claimJob(job.id)
+        clearPendingSend(job.chatId)
+        return
+    }
     const loc = await locateChat(job.chatId)
     if (!loc) {
         // Chat was deleted while the job ran — nothing to slot into.
@@ -522,15 +557,24 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
             || m?.chatId === job.generationId)
         : -1
     if (job.status === 'failed') {
+        // A server batch has no live client left to flush its result row; record
+        // the failure here (relay failures historically relied on the live path).
+        if (job.jobType === 'batch') {
+            recordJobRecoveryLog(job, { ok: false, error: job.error ?? 'Batch request failed' })
+        }
         // With the live message already in the chat the user saw this failure as
         // it happened; an error block on top would only duplicate it.
         diag(`recover ${job.id.slice(0, 8)}: failed job, existingIdx=${existingIdx}`)
         const mutated = existingIdx === -1 && insertJobError(loc, job, job.error ?? 'Model request failed')
         if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
         await claimJob(job.id)
+        if (job.jobType === 'batch') clearPendingSend(job.chatId)
         return
     }
-    if (job.status !== 'done') return
+    if (job.status !== 'done') {
+        if (job.jobType === 'batch') clearPendingSend(job.chatId)
+        return
+    }
     const result = await readJobResult(job)
     // A job recovered at boot never reached the live path's log flush (the tab
     // died mid-request), so record it here. The request body is absent by
@@ -568,6 +612,7 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
     }
     if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
     await claimJob(job.id)
+    if (job.jobType === 'batch') clearPendingSend(job.chatId)
 }
 
 // --- running jobs -----------------------------------------------------------
@@ -597,8 +642,9 @@ export function attachRunningJob(job: ModelJobRecord): void {
     let controller: AbortController | undefined
     if (!get(generationStates).has(genKey)) {
         startGeneration(genKey, registeredGenId, 'background')
-        // Wire the Stop button: aborting DELETEs the job (server aborts the
-        // upstream), stops the poll loop, and releases guard + status.
+        // Wire the Stop button: relay jobs DELETE (server aborts the
+        // upstream); batch jobs ask the server to cancel and keep polling
+        // until the provider confirms.
         controller = new AbortController()
         registerAbort(genKey, controller)
     }
@@ -609,11 +655,41 @@ export function attachRunningJob(job: ModelJobRecord): void {
             label: job.adapterKind ?? 'model',
             chatId: job.chatId,
             phase: 'background',
+            // A batch may run for days; keep its toast alive until the
+            // server-recorded provider deadline (plus the usual grace).
+            abandonAfterMs: job.jobType === 'batch' && typeof job.batchDeadlineAt === 'number'
+                ? Math.max(60_000, job.batchDeadlineAt + BATCH_POLL_GRACE_MS - Date.now())
+                : undefined,
             now: Date.now(),
         }))
+        if (job.jobType === 'batch') {
+            publishRecoveredBatchStatus(statusId, job, job.batchCancelRequested === true)
+        }
     }
     void pollRunningJob(job, genKey, registeredGenId, statusId, controller?.signal)
         .finally(() => attachedJobs.delete(job.id))
+}
+
+// A reattached batch shows the same provider-neutral badge as a live one.
+// Cancel-requested is a distinct state: it must never look like a return to
+// "running" while the cancel is in flight.
+function publishRecoveredBatchStatus(statusId: string, job: ModelJobRecord, cancelRequested: boolean): void {
+    const canceled = cancelRequested || job.batchCancelRequested === true || job.batchState === 'cancel-requested'
+    const text = canceled
+        ? requestStatusText('batchCancelRequested')
+        : (job.batchState === 'submitted' || job.batchState === 'queued'
+            ? requestStatusText('batchSubmitted')
+            : requestStatusText('batchRunning'))
+    safeStatus(() => addBadge(statusId, { key: 'batch', text, tone: canceled ? 'warn' : 'info' }))
+}
+
+async function cancelServerBatchJob(jobId: string): Promise<boolean> {
+    try {
+        const res = await fetch(`/api/model-jobs/${jobId}/cancel`, { method: 'POST', headers: await authHeader() })
+        return res.ok
+    } catch {
+        return false
+    }
 }
 
 async function pollRunningJob(
@@ -623,9 +699,31 @@ async function pollRunningJob(
     statusId: string | undefined,
     abortSignal?: AbortSignal,
 ): Promise<void> {
-    const deadline = Date.now() + JOB_POLL_DEADLINE_MS
-    let interval = JOB_POLL_INITIAL_MS
+    const isBatch = job.jobType === 'batch'
+    // Relay jobs give up after the server's max upstream window. A batch can
+    // legitimately run for days, so it uses the provider deadline the server
+    // recorded (plus the status-toast grace).
+    const deadline = isBatch
+        ? Math.max(Date.now() + JOB_POLL_DEADLINE_MS, (job.batchDeadlineAt ?? 0) + BATCH_POLL_GRACE_MS)
+        : Date.now() + JOB_POLL_DEADLINE_MS
+    // Cancel request seen from any source: the local Stop button, or another
+    // device/tab that already asked the server to cancel.
+    let cancelRequested = isBatch
+        && (job.batchCancelRequested === true || job.batchState === 'cancel-requested')
+    let cancelDelivered = isBatch && job.batchCancelRequested === true
+    let lastBatchBadge = ''
+    const updateBatchBadge = (current: ModelJobRecord) => {
+        if (!statusId) return
+        if (current.batchCancelRequested === true || current.batchState === 'cancel-requested') {
+            cancelRequested = true
+        }
+        const badge = `${cancelRequested}|${current.batchState ?? ''}`
+        if (badge === lastBatchBadge) return
+        lastBatchBadge = badge
+        publishRecoveredBatchStatus(statusId, current, cancelRequested)
+    }
     const finish = (outcome: 'done' | 'failed' | 'aborted', error?: string) => {
+        if (isBatch) clearPendingSend(job.chatId)
         // Only release the guard if it is still OUR registration (a completed
         // recovery must not end a generation the user started afterwards).
         if (get(generationStates).get(genKey)?.generationId === registeredGenId) {
@@ -636,18 +734,37 @@ async function pollRunningJob(
         }
     }
     abortSignal?.addEventListener('abort', () => {
-        // Stop pressed on the reattached job: DELETE the job fire-and-forget
-        // (abort must never hang on cleanup); the loop exit below stops the
-        // polling.
+        if (isBatch) {
+            // Never release here: the batch stays 'Cancel requested' until the
+            // provider confirms (or the job turns out to have finished, in
+            // which case its answer is discarded).
+            if (!cancelRequested) {
+                cancelRequested = true
+                updateBatchBadge(job)
+                // Retried by the poll loop if this call fails.
+                void cancelServerBatchJob(job.id).then((delivered) => {
+                    if (delivered) cancelDelivered = true
+                })
+            }
+            return
+        }
+        // Relay job: DELETE (server aborts the upstream) fire-and-forget; the
+        // loop exit below stops the polling.
         void (async () => {
             await fetch(`/api/model-jobs/${job.id}`, { method: 'DELETE', headers: await authHeader() })
         })().catch(() => {})
         finish('aborted')
     }, { once: true })
     while (Date.now() < deadline) {
-        await sleep(interval)
-        if (abortSignal?.aborted) return // finished by the abort listener
-        interval = Math.min(JOB_POLL_MAX_MS, Math.round(interval * 1.5))
+        await sleep(JOB_POLL_INTERVAL_MS)
+        // A relay Stop finishes immediately in the abort listener above; a
+        // batch Stop must keep polling for the provider's confirmation.
+        if (abortSignal?.aborted && !isBatch) return
+        // A failed cancel POST must be retried until the server records it;
+        // otherwise the provider runs the full batch and bills it.
+        if (isBatch && cancelRequested && !cancelDelivered) {
+            cancelDelivered = await cancelServerBatchJob(job.id)
+        }
         let res: Response
         try {
             res = await fetch(`/api/model-jobs/${job.id}`, { headers: await authHeader() })
@@ -666,8 +783,28 @@ async function pollRunningJob(
         } catch {
             continue
         }
-        if (current.status === 'running') continue
+        if (current.status === 'running') {
+            if (isBatch) {
+                if (current.batchCancelRequested === true) cancelDelivered = true
+                updateBatchBadge(current)
+            }
+            continue
+        }
         diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
+        if (current.claimed === true) {
+            // Another tab/device already collected this terminal job; it owns
+            // the message and its post-processing. Do not slot a raw copy in.
+            finish(current.status, current.status === 'failed' ? current.error : undefined)
+            return
+        }
+        if (isBatch && cancelRequested) {
+            // Stop wins: never slot in an answer that arrived after the user
+            // asked to cancel. Claim a completed job so boot recovery does not
+            // insert it later either.
+            if (current.status === 'done') await claimJob(job.id)
+            finish('aborted')
+            return
+        }
         if (current.status !== 'aborted') {
             try {
                 await recoverTerminalJob({ ...job, ...current })
@@ -728,6 +865,14 @@ export async function evaluatePendingSend(
     // A LIVE send in this tab still owns the chat: the record is protecting an
     // in-flight send (discovery fires on tab-return mid-send). Touch nothing.
     if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live') return null
+    // A durable job for this chat exists NOW (running or awaiting recovery):
+    // job recovery owns the outcome regardless of the tombstone's age. Check it
+    // before the min-age gate so a freshly started batch is not flagged as a
+    // resumable send while it is still running.
+    if (jobChatIds.has(record.chatId)) {
+        clearPendingSend(record.chatId)
+        return null
+    }
     if (typeof record.createdAt === 'number'
         && Date.now() - record.createdAt < PENDING_SEND_MIN_AGE_MS) {
         return null // possibly still running (maybe on another device) — let it age
@@ -743,13 +888,6 @@ export async function evaluatePendingSend(
     if (record.generationId
         && loc.chat.message.some((m) => m?.generationInfo?.generationId === record.generationId
             || m?.chatId === record.generationId)) {
-        clearPendingSend(record.chatId)
-        return null
-    }
-    // A job for this chat exists (running or awaiting recovery): the main
-    // request DID fire, so job recovery owns the outcome — a re-run here would
-    // double-generate.
-    if (jobChatIds.has(record.chatId)) {
         clearPendingSend(record.chatId)
         return null
     }
