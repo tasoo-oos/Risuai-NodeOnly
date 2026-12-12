@@ -1690,3 +1690,141 @@ describe('previewVertexGeminiBatchRequest', () => {
         expect(() => previewVertexGeminiBatchRequest(prepared, TARGET, '../escape')).toThrow(ModelPresetAdapterError)
     })
 })
+
+describe('rejected tokens and gRPC OK row status', () => {
+    test('a 401 invalidates the cached token before the retry', async () => {
+        let clock = 0
+        let polls = 0
+        const order: string[] = []
+        const authHeaders: VertexBatchAuthHeaders = Object.assign(
+            async () => {
+                order.push('token')
+                return { Authorization: 'Bearer t' }
+            },
+            { invalidate: vi.fn(() => { order.push('invalidate') }) },
+        )
+        const { fetchImpl } = captureFetch((call) => {
+            if (isPollCall(call)) {
+                polls += 1
+                if (polls === 1) return textResponse('token expired', 401)
+                return jsonResponse(succeededJob())
+            }
+            if (isListCall(call)) return jsonResponse({ items: [{ name: PREDICTIONS_NAME }] })
+            if (isDownloadCall(call)) return textResponse(OK_LINE)
+            throw new Error(`unexpected ${call.url}`)
+        })
+        const job = makeJob(fetchImpl, { authHeaders, now: () => clock, sleep: async (ms) => { clock += ms } })
+
+        expect(await job.wait()).toEqual({ type: 'success', result: 'batch ok' })
+        expect(authHeaders.invalidate).toHaveBeenCalledTimes(1)
+        expect(order.slice(0, 3)).toEqual(['token', 'invalidate', 'token'])
+    })
+
+    test.each([
+        ['upload', (call: CapturedCall) => isUploadCall(call)],
+        ['create', (call: CapturedCall) => isCreateCall(call)],
+    ])('a 401 on submit (%s) invalidates the cached token', async (_case, rejects) => {
+        const invalidate = vi.fn()
+        const authHeaders: VertexBatchAuthHeaders = Object.assign(async () => ({ Authorization: 'Bearer t' }), { invalidate })
+        const { fetchImpl } = captureFetch((call) => {
+            if (rejects(call)) return textResponse('token revoked', 401)
+            if (isUploadCall(call)) return jsonResponse({ name: 'ok' })
+            if (isCreateCall(call)) return jsonResponse({ name: JOB_NAME, state: 'JOB_STATE_PENDING' })
+            throw new Error(`unexpected ${call.url}`)
+        })
+        const submitted = await submitVertexGeminiBatchJob({
+            body: BATCH_BODY,
+            target: TARGET,
+            authHeaders,
+            fetchImpl,
+            customId: CUSTOM_ID,
+        })
+        expect(submitted.ok).toBe(false)
+        expect(invalidate).toHaveBeenCalledTimes(1)
+    })
+
+    test('a 401 on the predictions download invalidates the cached token', async () => {
+        let clock = 0
+        let downloads = 0
+        const invalidate = vi.fn()
+        const authHeaders: VertexBatchAuthHeaders = Object.assign(async () => ({ Authorization: 'Bearer t' }), { invalidate })
+        const { fetchImpl } = captureFetch((call) => {
+            if (isPollCall(call)) return jsonResponse(succeededJob())
+            if (isListCall(call)) return jsonResponse({ items: [{ name: PREDICTIONS_NAME }] })
+            if (isDownloadCall(call)) {
+                downloads += 1
+                return downloads === 1 ? textResponse('expired', 401) : textResponse(OK_LINE)
+            }
+            throw new Error(`unexpected ${call.url}`)
+        })
+        const job = makeJob(fetchImpl, { authHeaders, now: () => clock, sleep: async (ms) => { clock += ms } })
+        expect(await job.wait()).toEqual({ type: 'success', result: 'batch ok' })
+        expect(invalidate).toHaveBeenCalledTimes(1)
+    })
+
+    test('a non-401 failure keeps the cached token', async () => {
+        let clock = 0
+        let polls = 0
+        const invalidate = vi.fn()
+        const authHeaders: VertexBatchAuthHeaders = Object.assign(async () => ({ Authorization: 'Bearer t' }), { invalidate })
+        const { fetchImpl } = captureFetch((call) => {
+            if (isPollCall(call)) {
+                polls += 1
+                if (polls === 1) return textResponse('unavailable', 503)
+                return jsonResponse(succeededJob())
+            }
+            if (isListCall(call)) return jsonResponse({ items: [{ name: PREDICTIONS_NAME }] })
+            if (isDownloadCall(call)) return textResponse(OK_LINE)
+            throw new Error(`unexpected ${call.url}`)
+        })
+        const job = makeJob(fetchImpl, { authHeaders, now: () => clock, sleep: async (ms) => { clock += ms } })
+        expect(await job.wait()).toEqual({ type: 'success', result: 'batch ok' })
+        expect(invalidate).not.toHaveBeenCalled()
+    })
+
+    test('createVertexBatchAuthHeaders().invalidate clears the default token cache', async () => {
+        const cacheModule = await import('src/ts/preset/adapter/googleServiceAccount/cache')
+        const clear = vi.spyOn(cacheModule.getDefaultServiceAccountTokenCache(), 'clear')
+        try {
+            const headers = createVertexBatchAuthHeaders(vertexPreset(), { apiKey: 'sa-json' })
+            headers.invalidate?.()
+            expect(clear).toHaveBeenCalledTimes(1)
+        } finally {
+            clear.mockRestore()
+        }
+    })
+
+    function lineWithStatus(status: unknown): string {
+        return JSON.stringify({ ...(JSON.parse(OK_LINE) as Record<string, unknown>), status })
+    }
+
+    test.each([
+        ['{"code":0}'],
+        ['{"code":0,"message":""}'],
+        ['{}'],
+    ])('a JSON-string status %s is gRPC OK, not a row failure', async (status) => {
+        const { fetchImpl } = captureFetch((call) => {
+            if (isPollCall(call)) return jsonResponse(succeededJob())
+            if (isListCall(call)) return jsonResponse({ items: [{ name: PREDICTIONS_NAME }] })
+            if (isDownloadCall(call)) return textResponse(lineWithStatus(status))
+            throw new Error(`unexpected ${call.url}`)
+        })
+        expect(await makeJob(fetchImpl).wait()).toEqual({ type: 'success', result: 'batch ok' })
+    })
+
+    test.each([
+        ['{"code":3}', '{"code":3}'],
+        ['{"code":"INVALID_ARGUMENT"}', '{"code":"INVALID_ARGUMENT"}'],
+        ['{"details":["quota"]}', '{"details":["quota"]}'],
+        ['{"code":0,"message":"odd"}', 'Vertex batch request failed: odd (code 0)'],
+        ['not json', 'not json'],
+    ])('a JSON-string status %s is still a row failure', async (status, message) => {
+        const { fetchImpl } = captureFetch((call) => {
+            if (isPollCall(call)) return jsonResponse(succeededJob())
+            if (isListCall(call)) return jsonResponse({ items: [{ name: PREDICTIONS_NAME }] })
+            if (isDownloadCall(call)) return textResponse(lineWithStatus(status))
+            throw new Error(`unexpected ${call.url}`)
+        })
+        expect(await makeJob(fetchImpl).wait()).toEqual({ type: 'fail', result: message })
+    })
+})

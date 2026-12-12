@@ -173,6 +173,17 @@ describe('runToolLoop', () => {
         expect(executeTool).not.toHaveBeenCalled()
     })
 
+    test('rethrows a typed abort on the first send instead of returning the abort marker', async () => {
+        const executeTool = vi.fn()
+        const abort = new ToolLoopAbortError('Anthropic batch canceled')
+        const send = vi.fn().mockRejectedValueOnce(abort)
+        await expect(
+            runToolLoop(initial, { send, executeTool, maxSteps: 8 }),
+        ).rejects.toBe(abort)
+        expect(executeTool).not.toHaveBeenCalled()
+        expect(send).toHaveBeenCalledTimes(1)
+    })
+
     test('stops launching tools mid-batch once aborted (no further side effects)', async () => {
         // Parallel batch of two write-side tools; the user cancels while the first
         // runs. The second must NOT fire, and the loop returns partial (no re-run).

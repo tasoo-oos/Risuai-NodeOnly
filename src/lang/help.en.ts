@@ -200,7 +200,7 @@ export const helpEn = {
         legacyMediaFindings: "If enabled, it will use the old method to find media assets, without using the additional search algorithm.",
         comfyWorkflow:
             "Put the API workflow of comfy UI. you can get your API workflow in comfy UI by pressing the 'Workflow > Export (API)' button. you must also put {{risu_prompt}} in you workflow text. the {{risu_prompt}} will be replaced with the prompt provided by the Risu.",
-        automaticCachePoint: "Automatically create a prompt cache point after the chat ends if one does not exist. Used by supported classic Claude and ModelPreset Gemini context-cache paths.",
+        automaticCachePoint: "Automatically create a prompt cache point after the chat ends if one does not exist. Used by classic Claude caching, ModelPreset Anthropic prompt caching and ModelPreset Gemini context caching.",
         experimentalChatCompressionDesc:
             "Compresses the unused chat data and saves in seperate file. this greatly reduces the size of the chat data, and greatly improves the performance, however its experimental and can be unstable, causing issues in backup feature and more.",
         promptInfoInsideChatDesc:
@@ -364,7 +364,7 @@ export const helpEn = {
         antiServerOverload:
             "Automatically increase retry intervals when an API server responds as overloaded (for example 429 or 503). Helps reduce pressure on unstable providers.",
         claude1HourCaching:
-            "Use Claude's 1-hour prompt cache TTL instead of the default 5-minute cache. This can save more cost for repeated contexts, but 1-hour cache pricing differs.",
+            "Use Claude's 1-hour prompt cache TTL instead of the default 5-minute cache. This can save more cost for repeated contexts, but 1-hour cache pricing differs. Classic Claude requests only; Model Presets use their own Cache mode setting.",
         claudeBatching:
             "Use Claude Batch API for legacy/classic Claude requests only. ModelPreset Anthropic batch uses the preset's service_tier=batch value instead. Cheaper, but responses may take minutes to hours. It is not applied to the preset request.",
         rememberToolUsage:

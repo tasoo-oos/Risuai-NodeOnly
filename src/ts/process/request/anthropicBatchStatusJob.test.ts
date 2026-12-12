@@ -38,7 +38,10 @@ describe('wrapAnthropicBatchStatusJob', () => {
         vi.restoreAllMocks()
     })
 
-    test('preserves a late successful batch result after abort', async () => {
+    // Stop wins: the send pipeline discards an answer that lands after Stop
+    // (as the server-side batch path does), so the wrapper reports the late
+    // success as canceled and must not end the toast green.
+    test('reports a late successful batch result after abort as canceled', async () => {
         const controller = new AbortController()
         controller.abort()
         startStatus('g1', { kind: 'main', label: 'preset', phase: 'waiting', now: 0 })
@@ -54,10 +57,11 @@ describe('wrapAnthropicBatchStatusJob', () => {
         })
 
         const entry = get(requestStatuses).get('g1')!
-        expect(result).toEqual({ type: 'success', result: 'Late success' })
+        expect(result).toEqual({ type: 'canceled', result: 'Aborted' })
         expect(forwarded).toEqual(['succeeded'])
-        expect(entry.phase).toBe('done')
-        expect(entry.badges).toContainEqual({ key: 'batch', text: 'Batch completed', tone: 'success' })
+        expect(entry.phase).toBe('aborted')
+        expect(entry.badges).toContainEqual({ key: 'batch', text: 'Batch canceled', tone: 'warn' })
+        expect(entry.badges).not.toContainEqual({ key: 'batch', text: 'Batch completed', tone: 'success' })
     })
 
     test('defers aborted terminal non-success statuses until abort reclassification', async () => {
@@ -268,17 +272,18 @@ describe('wrapAnthropicBatchStatusJob', () => {
         const waiting = wrapAnthropicBatchStatusJob(job, 'g1').wait({ signal: controller.signal })
         await new Promise((resolve) => setTimeout(resolve, 0))
 
-        // The cancel response says canceled, but the batch may still succeed
-        // (late success), so the toast must stay in cancel-requested.
+        // The cancel response says canceled, but the provider's final state is
+        // not known yet, so the toast must stay in cancel-requested until
+        // wait() settles.
         let entry = get(requestStatuses).get('g1')!
         expect(entry.phase).toBe('waiting')
         expect(entry.badges).toContainEqual({ key: 'batch', text: 'Batch cancel requested', tone: 'warn' })
 
         resolveWait?.({ type: 'success', result: 'late success' })
-        await waiting
+        expect(await waiting).toEqual({ type: 'canceled', result: 'Aborted' })
         entry = get(requestStatuses).get('g1')!
-        expect(entry.phase).toBe('done')
-        expect(entry.badges).toContainEqual({ key: 'batch', text: 'Batch completed', tone: 'success' })
+        expect(entry.phase).toBe('aborted')
+        expect(entry.badges).toContainEqual({ key: 'batch', text: 'Batch canceled', tone: 'warn' })
     })
 
     test('ignores standalone cancel() after wait() settled', async () => {

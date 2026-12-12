@@ -101,4 +101,22 @@ describe('requestChatData provider-job post-processing', () => {
         expect(error).toHaveBeenCalled()
         error.mockRestore()
     })
+
+    test('a Stop while the afterRequest replacers run ends the job as canceled', async () => {
+        const controller = new AbortController()
+        const finished: unknown[] = []
+        const job = { ...fakeJob('answer'), finishMappedResult: (result: unknown) => { finished.push(result) } }
+        mocks.requestOpenAI.mockResolvedValueOnce({ type: 'job', job })
+        mocks.afterReplacers.add(async (content) => {
+            controller.abort()
+            return content
+        })
+        const res = await requestChatData({ formated: [{ role: 'user', content: 'hi' }], bias: {} } as any, 'model')
+        if (res.type !== 'job') throw new Error('expected a job')
+
+        // The send pipeline discards an answer after Stop, so the status must
+        // end canceled rather than green.
+        expect(await res.job.wait({ signal: controller.signal })).toEqual({ type: 'canceled', result: 'Aborted' })
+        expect(finished).toEqual([{ type: 'canceled', result: 'Aborted' }])
+    })
 })
