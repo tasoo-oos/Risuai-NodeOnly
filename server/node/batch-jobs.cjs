@@ -753,6 +753,7 @@ function createGoogleTokenProvider(config) {
         const result = await request(fetchImpl, serviceAccount.tokenUri, {
             method: 'POST',
             signal,
+            ...(config.rejectRedirects && { redirect: 'manual' }),
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
                 Accept: 'application/json',
@@ -823,5 +824,7 @@ module.exports = {
     createGoogleTokenProvider,
     hasRejectedGcsPrefix,
     isValidVertexJobName,
+    isTransientStatus,
     parseServiceAccountJson,
+    request,
 };
