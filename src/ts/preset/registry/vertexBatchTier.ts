@@ -16,11 +16,15 @@ import type {
 import { buildPresetHeaders } from '../adapter/buildRequest'
 
 export const VERTEX_BATCH_SHARED_REQUEST_TYPE = 'batch'
+export const VERTEX_DEFERRED_SHARED_REQUEST_TYPE = 'deferred'
 export const VERTEX_SHARED_REQUEST_TYPE_HEADER = 'X-Vertex-AI-LLM-Shared-Request-Type'
 export const VERTEX_BATCH_OUTPUT_URI_KEY = 'batchOutputUri'
 
 const SHARED_REQUEST_TYPE_KEY = 'sharedRequestType'
 const BATCH_OPTION = { value: VERTEX_BATCH_SHARED_REQUEST_TYPE, label: 'Batch' } as const
+const DEFERRED_OPTION = { value: VERTEX_DEFERRED_SHARED_REQUEST_TYPE, label: 'Deferred' } as const
+const DEFERRED_WARNING = 'Deferred requires the global endpoint and Server-Side Requests for main text chat. Google stores the full request and response for 7 days. Google targets 95% of turns within 24 hours (not guaranteed).'
+const DEFERRED_WARNING_KO = 'Deferred는 글로벌 엔드포인트와 메인 텍스트 채팅의 서버 사이드 요청이 필요해요. Google은 전체 요청 및 응답을 7일 동안 보관하고, 요청의 95%를 24시간 안에 처리하는 것을 목표로 해요(보장되지 않아요).'
 
 const BATCH_OUTPUT_URI_FIELD: RegistryFieldSchema = {
     key: VERTEX_BATCH_OUTPUT_URI_KEY,
@@ -49,18 +53,25 @@ export function withVertexBatchSchema(
     let changed = false
     const next = schema.map((field) => {
         if (field?.key !== SHARED_REQUEST_TYPE_KEY || !Array.isArray(field.enum) || field.enum.length === 0) return field
-        if (field.mapsTo?.target !== 'header' || field.mapsTo.path !== VERTEX_SHARED_REQUEST_TYPE_HEADER) return field
-        if (field.enum.some((option) => option?.value === VERTEX_BATCH_SHARED_REQUEST_TYPE)) return field
+        if (!mapsToSharedRequestType(field)) return field
+        const options = [BATCH_OPTION, DEFERRED_OPTION].filter(({ value }) => !field.enum!.some((option) => option?.value === value))
+        const descriptionEn = typeof field.description === 'string' ? field.description : undefined
+        const ko = typeof field.descriptionI18n?.ko === 'string' ? field.descriptionI18n.ko : undefined
+        if (!options.length && descriptionEn?.includes(DEFERRED_WARNING) && ko?.includes(DEFERRED_WARNING_KO)) return field
         changed = true
-        return { ...field, enum: [...field.enum, { ...BATCH_OPTION }] }
+        const description = descriptionEn?.includes(DEFERRED_WARNING)
+            ? descriptionEn : [descriptionEn, DEFERRED_WARNING].filter(Boolean).join(' ')
+        return {
+            ...field, enum: [...field.enum, ...options.map((option) => ({ ...option }))], description,
+            descriptionI18n: { ...field.descriptionI18n, ko: ko?.includes(DEFERRED_WARNING_KO) ? ko : [ko, DEFERRED_WARNING_KO].filter(Boolean).join(' ') },
+        }
     })
     // The output URI field only makes sense when Batch is actually offered; a
     // profile whose header select is missing or lacks the option keeps its
     // schema untouched apart from the option addition above.
     const offersBatch = next.some((field) =>
         field?.key === SHARED_REQUEST_TYPE_KEY
-        && field.mapsTo?.target === 'header'
-        && field.mapsTo.path === VERTEX_SHARED_REQUEST_TYPE_HEADER
+        && mapsToSharedRequestType(field)
         && field.enum?.some((option) => option?.value === VERTEX_BATCH_SHARED_REQUEST_TYPE))
     if (offersBatch && !next.some(hasBatchOutputUriMapping)) {
         changed = true
@@ -84,6 +95,11 @@ function batchOutputUriField(): RegistryFieldSchema {
 function hasBatchOutputUriMapping(field: RegistryFieldSchema | null | undefined): boolean {
     return field?.key === VERTEX_BATCH_OUTPUT_URI_KEY
         || (field?.mapsTo?.target === 'custom' && field.mapsTo.path === VERTEX_BATCH_OUTPUT_URI_KEY)
+}
+
+function mapsToSharedRequestType(field: RegistryFieldSchema | null | undefined): boolean {
+    return field?.mapsTo?.target === 'header' && typeof field.mapsTo.path === 'string'
+        && field.mapsTo.path.toLowerCase() === VERTEX_SHARED_REQUEST_TYPE_HEADER.toLowerCase()
 }
 
 export function withVertexBatchUiSchema<U extends ResolvedModelProfileSnapshot['uiSchema']>(
@@ -154,12 +170,30 @@ export function readVertexBatchOutputUri(preset: ModelPreset): string | undefine
  * later 'flex' is not batch (the wire carries 'batch, flex') and ' batch ' is.
  */
 export function isVertexBatchHeaderValue(headers: Record<string, string>): boolean {
+    return sharedRequestTypeHeaderValues(headers).join(', ') === VERTEX_BATCH_SHARED_REQUEST_TYPE
+}
+
+function sharedRequestTypeHeaderValues(headers: Record<string, string>): string[] {
     const name = VERTEX_SHARED_REQUEST_TYPE_HEADER.toLowerCase()
     const values: string[] = []
     for (const [key, value] of Object.entries(headers ?? {})) {
         if (key.toLowerCase() === name) values.push(String(value).trim())
     }
-    return values.length > 0 && values.join(', ') === VERTEX_BATCH_SHARED_REQUEST_TYPE
+    return values
+}
+
+/** Do not let a conflicting override turn an explicitly selected Deferred request into online/Batch. */
+export function presetSelectsVertexDeferred(preset: ModelPreset): boolean {
+    const snapshot = preset.profileSnapshot
+    if (snapshot.adapterKind !== 'google-gemini') return false
+    const values = sharedRequestTypeHeaderValues(buildPresetHeaders(preset))
+    if (values.some((value) => value.split(',').some((part) => part.trim().toLowerCase() === VERTEX_DEFERRED_SHARED_REQUEST_TYPE))) return true
+    return snapshot.schema?.some((field) => mapsToSharedRequestType(field)
+        && (preset.userValues?.[field.key] ?? field.default) === VERTEX_DEFERRED_SHARED_REQUEST_TYPE) ?? false
+}
+
+export function isVertexDeferredHeaderValue(headers: Record<string, string>): boolean {
+    return sharedRequestTypeHeaderValues(headers).join(', ') === VERTEX_DEFERRED_SHARED_REQUEST_TYPE
 }
 
 /**
@@ -189,8 +223,8 @@ export function withoutVertexBatchSchema<U extends ResolvedModelProfileSnapshot[
     adapterKind: AdapterKind | string,
 ): { schema: RegistryFieldSchema[]; uiSchema: U } {
     if (adapterKind !== 'google-gemini' || !Array.isArray(schema)) return { schema, uiSchema }
-    const header = VERTEX_SHARED_REQUEST_TYPE_HEADER.toLowerCase()
     const removedKeys = new Set<string>()
+    const isOfflineTier = (value: unknown) => value === VERTEX_BATCH_SHARED_REQUEST_TYPE || value === VERTEX_DEFERRED_SHARED_REQUEST_TYPE
     let changed = false
     const next: RegistryFieldSchema[] = []
     for (const field of schema) {
@@ -199,17 +233,20 @@ export function withoutVertexBatchSchema<U extends ResolvedModelProfileSnapshot[
             changed = true
             continue
         }
-        if (field?.mapsTo?.target === 'header' && typeof field.mapsTo.path === 'string'
-            && field.mapsTo.path.toLowerCase() === header
+        if (field && mapsToSharedRequestType(field)
             && ((Array.isArray(field.enum)
-                && field.enum.some((option) => option?.value === VERTEX_BATCH_SHARED_REQUEST_TYPE))
-                || field.default === VERTEX_BATCH_SHARED_REQUEST_TYPE)) {
+                && field.enum.some((option) => isOfflineTier(option?.value)))
+                || isOfflineTier(field.default))) {
             changed = true
             const stripped: RegistryFieldSchema = { ...field }
             if (Array.isArray(field.enum)) {
-                stripped.enum = field.enum.filter((option) => option?.value !== VERTEX_BATCH_SHARED_REQUEST_TYPE)
+                stripped.enum = field.enum.filter((option) => !isOfflineTier(option?.value))
             }
-            if (stripped.default === VERTEX_BATCH_SHARED_REQUEST_TYPE) delete stripped.default
+            if (isOfflineTier(stripped.default)) delete stripped.default
+            if (typeof stripped.description === 'string' && stripped.description.includes(DEFERRED_WARNING)) stripped.description = stripped.description.replace(DEFERRED_WARNING, '').trim()
+            if (typeof stripped.descriptionI18n?.ko === 'string' && stripped.descriptionI18n.ko.includes(DEFERRED_WARNING_KO)) {
+                stripped.descriptionI18n = { ...stripped.descriptionI18n, ko: stripped.descriptionI18n.ko.replace(DEFERRED_WARNING_KO, '').trim() }
+            }
             next.push(stripped)
             continue
         }

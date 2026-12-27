@@ -15,13 +15,14 @@ import { addBadge, clearStatus, endStatus, startStatus } from 'src/ts/status/req
 import { authHeader, isShortJobBody } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
 import { parseSseStream } from 'src/ts/preset/adapter/sse'
-import { requestStatusText } from './requestStatusText'
+import { asyncRequestStatusText, deferredPartialWarning } from './requestStatusText'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
 import { extractErrorMessage } from 'src/ts/preset/adapter/error'
 import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
 import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter/types'
+import { parseVertexDeferredResponse, VERTEX_GEMINI_DEFERRED } from './vertexGeminiDeferred'
 
 // Bootstrap recovery for server-side model jobs (Stage 4 of
 // .agent/notes/model-preset-server-side-requests.md, §3 "복귀" / §5 row 4).
@@ -221,6 +222,7 @@ export function decodeJsonJournalDetailed(kind: string | null | undefined, text:
     const raw: unknown = JSON.parse(text)
     const response = kind === 'anthropic-messages' ? parseAnthropicMessage(raw)
         : kind === 'google-gemini' ? parseGeminiResponse(raw)
+        : kind === VERTEX_GEMINI_DEFERRED ? parseVertexDeferredResponse(raw)
         : parseChatCompletion(raw)
     return { text: formatReasoningParts(response.reasoning) + response.text, usage: response.usage, ...(response.finishReason && { finishReason: response.finishReason }) }
 }
@@ -408,6 +410,7 @@ function recordJobRecoveryLog(
     job: ModelJobRecord,
     result: ({ ok: true } & DecodedJournal) | { ok: false, error: string },
 ): void {
+    const deferred = job.adapterKind === VERTEX_GEMINI_DEFERRED
     recordRequestLog({
         timestamp: Date.now(),
         category: 'llm',
@@ -420,10 +423,10 @@ function recordJobRecoveryLog(
         // where query-auth providers put the key), so a recovered entry shows
         // the same endpoint a live one does. Older jobs predating that column
         // fall back to the adapter kind.
-        url: job.targetOrigin ?? `https://model-job.local/${job.adapterKind ?? 'unknown'}`,
+        url: (deferred ? job.batchResult?.url : undefined) ?? job.targetOrigin ?? `https://model-job.local/${job.adapterKind ?? 'unknown'}`,
         model: job.model,
-        method: 'POST',
-        status: job.upstreamStatus ?? undefined,
+        method: deferred ? 'GET' : 'POST',
+        status: (deferred ? job.batchResult?.status : undefined) ?? job.upstreamStatus ?? undefined,
         success: result.ok === true,
         route: 'job',
         streaming: job.streaming === true,
@@ -913,6 +916,10 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
     }
     if (needsSave(mutated, targetExistingIdx) && !(await persistRecoveredChat(targetLoc, job))) return
     await claimJob(job.id)
+    if (mutated && result.ok && job.adapterKind === VERTEX_GEMINI_DEFERRED) {
+        const warning = deferredPartialWarning(result.finishReason)
+        if (warning) notifyInfo(warning)
+    }
     if (job.jobType === 'batch') clearPendingSend(job.chatId)
 }
 
@@ -976,11 +983,12 @@ export function attachRunningJob(job: ModelJobRecord): void {
 // "running" while the cancel is in flight.
 function publishRecoveredBatchStatus(statusId: string, job: ModelJobRecord, cancelRequested: boolean): void {
     const canceled = cancelRequested || job.batchCancelRequested === true || job.batchState === 'cancel-requested'
+    const deferred = job.batchProvider === VERTEX_GEMINI_DEFERRED
     const text = canceled
-        ? requestStatusText('batchCancelRequested')
+        ? asyncRequestStatusText('batchCancelRequested', deferred)
         : (job.batchState === 'submitted' || job.batchState === 'queued'
-            ? requestStatusText('batchSubmitted')
-            : requestStatusText('batchRunning'))
+            ? asyncRequestStatusText('batchSubmitted', deferred)
+            : asyncRequestStatusText('batchRunning', deferred))
     safeStatus(() => addBadge(statusId, { key: 'batch', text, tone: canceled ? 'warn' : 'info' }))
 }
 
@@ -1001,6 +1009,7 @@ async function pollRunningJob(
     abortSignal?: AbortSignal,
 ): Promise<void> {
     const isBatch = job.jobType === 'batch'
+    const deferred = job.batchProvider === VERTEX_GEMINI_DEFERRED
     let interval = isBatch ? JOB_POLL_INTERVAL_MS : JOB_POLL_INITIAL_MS
     // Relay jobs give up after the server's max upstream window. A batch can
     // legitimately run for days, so it uses the provider deadline the server
@@ -1043,10 +1052,10 @@ async function pollRunningJob(
             // batch's terminal badge (batchStatusJob.ts).
             if (isBatch) {
                 safeStatus(() => addBadge(statusId, outcome === 'done'
-                    ? { key: 'batch', text: requestStatusText('batchSucceeded'), tone: 'success' }
+                    ? { key: 'batch', text: asyncRequestStatusText('batchSucceeded', deferred), tone: 'success' }
                     : {
                         key: 'batch',
-                        text: requestStatusText(outcome === 'failed' ? 'batchFailed' : 'batchCanceled'),
+                        text: asyncRequestStatusText(outcome === 'failed' ? 'batchFailed' : 'batchCanceled', deferred),
                         tone: 'warn',
                     }))
             }

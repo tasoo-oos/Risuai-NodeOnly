@@ -17,7 +17,7 @@ export interface ProviderJobStatus {
 }
 
 export type ProviderJobResult =
-    | { type: 'success'; result: string }
+    | { type: 'success'; result: string; finishReason?: string }
     | { type: 'fail'; result: string }
     | { type: 'canceled'; result?: string }
 
@@ -90,7 +90,8 @@ export async function resolveRequestJob(
         result = { type: 'fail', result: error instanceof Error ? error.message : String(error) }
     }
     if (result.type === 'success') {
-        return { type: 'success', result: result.result, special: res.special, model: res.model, modelLabel: res.modelLabel }
+        return { type: 'success', result: result.result, special: res.special, model: res.model, modelLabel: res.modelLabel,
+            ...(result.finishReason && { finishReason: result.finishReason }) }
     }
     return {
         type: 'fail',

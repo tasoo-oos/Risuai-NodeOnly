@@ -35,6 +35,9 @@ import {
     type AdapterPreparedRequest,
 } from "src/ts/preset/adapter";
 import { formatReasoningParts } from "src/ts/preset/adapter/reasoning";
+import { prepareGoogleChatRequestForDeferred } from 'src/ts/preset/adapter/googleGemini';
+import { parseServiceAccountJson } from 'src/ts/preset/adapter/googleServiceAccount/serviceAccount';
+import { isNodeServer } from 'src/ts/platform';
 import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "src/ts/preset/types";
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
@@ -63,11 +66,12 @@ import { ServerBatchJob, createServerBatchJob, type ServerBatchSubmitLog } from 
 import { chatGenKey, markBatchWait } from 'src/ts/process/generationState';
 import { BATCH_STATUS_ABANDON_GRACE_MS, wrapBatchStatusJob } from './batchStatusJob';
 import { createPresetBatchToolLoopJob } from './presetBatchToolLoop';
-import { requestStatusText } from './requestStatusText';
+import { asyncRequestStatusText } from './requestStatusText';
 import { ANTHROPIC_BATCH_SERVICE_TIER, isAnthropicBatchProvider } from 'src/ts/preset/registry/anthropicBatchTier';
 import {
-    isVertexBatchHeaderValue, presetMaySelectVertexBatch, readVertexBatchOutputUri,
+    isVertexBatchHeaderValue, isVertexGeminiBatchProvider, presetMaySelectVertexBatch, presetSelectsVertexDeferred, readVertexBatchOutputUri,
 } from 'src/ts/preset/registry/vertexBatchTier';
+import { toVertexDeferredRequest, VERTEX_DEFERRED_TIMEOUT_MS, VERTEX_GEMINI_DEFERRED } from './vertexGeminiDeferred';
 
 export type ToolCall = {
     name: string;
@@ -185,7 +189,7 @@ function mapProviderJobResult(
             if (result.type !== 'success') return result
             let mapped: ProviderJobResult
             try {
-                mapped = { type: 'success' as const, result: await mapSuccess(result.result) }
+                mapped = { ...result, result: await mapSuccess(result.result) }
             } catch (e) {
                 mapped = { type: 'fail' as const, result: e instanceof Error ? e.message : String(e) }
             }
@@ -792,6 +796,7 @@ export interface PresetBatchJobResponseOptions {
     abortSignal?: AbortSignal | null
     /** How long the status toast keeps waiting before it gives up on the job. */
     abandonAfterMs: number
+    deferred?: boolean
     submit: () => Promise<
         | { ok: true, job: ProviderBatchJob }
         | { ok: false, error: string }
@@ -809,7 +814,7 @@ export interface PresetBatchJobResponseOptions {
 // submit() and, when tools are enabled, a tool-loop factory. Returns null only
 // when the caller should fall back to the browser-side batch path.
 export async function createPresetBatchJobResponse(options: PresetBatchJobResponseOptions): Promise<requestDataResponse | null> {
-    const { preset, wireModel, status, abortSignal } = options
+    const { preset, wireModel, status, abortSignal, deferred } = options
     if (status?.report) {
         safeStatus(() => {
             startStatus(status.genId, {
@@ -822,7 +827,7 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
             })
             addBadge(status.genId, {
                 key: 'batch',
-                text: requestStatusText('batchSubmitting'),
+                text: asyncRequestStatusText('batchSubmitting', deferred),
                 tone: 'info',
             })
         })
@@ -832,13 +837,13 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
             safeStatus(() => {
                 addBadge(status.genId, {
                     key: 'batch',
-                    text: requestStatusText('batchCanceled'),
+                    text: asyncRequestStatusText('batchCanceled', deferred),
                     tone: 'warn',
                 })
                 endStatus(status.genId, 'aborted', { now: Date.now() })
             })
         }
-        return { type: 'fail', result: 'Aborted', model: wireModel, modelLabel: preset.name }
+        return { type: 'fail', result: 'Aborted', model: wireModel, modelLabel: preset.name, ...(deferred && { noRetry: true }) }
     }
     // A batch submit can take longer than STOP_GRACE_MS (Vertex: OAuth +
     // upload + job create). Mark the chat as batch-waiting for the duration so
@@ -874,8 +879,8 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
                 addBadge(status.genId, {
                     key: 'batch',
                     text: outcome === 'failed'
-                        ? requestStatusText('batchFailed')
-                        : requestStatusText('batchCanceled'),
+                        ? asyncRequestStatusText('batchFailed', deferred)
+                        : asyncRequestStatusText('batchCanceled', deferred),
                     tone: 'warn',
                 })
                 endStatus(status.genId, outcome, {
@@ -902,14 +907,14 @@ export async function createPresetBatchJobResponse(options: PresetBatchJobRespon
             addBadge(status.genId, {
                 key: 'batch',
                 text: abortedAfterSubmit
-                    ? requestStatusText('batchCancelRequested')
-                    : requestStatusText('batchSubmitted'),
+                    ? asyncRequestStatusText('batchCancelRequested', deferred)
+                    : asyncRequestStatusText('batchSubmitted', deferred),
                 tone: abortedAfterSubmit ? 'warn' : 'info',
             })
         })
     }
     const toolLoopJob = options.wrapToolLoop ? options.wrapToolLoop(submission.job) : submission.job
-    const job = status?.report ? wrapBatchStatusJob(toolLoopJob, status.genId) : toolLoopJob
+    const job = status?.report ? wrapBatchStatusJob(toolLoopJob, status.genId, deferred) : toolLoopJob
     return {
         type: 'job',
         job,
@@ -1085,6 +1090,53 @@ async function submitVertexBatchOnServer(args: {
         headers: preview.headers,
         body: requestBody,
     })
+    return outcome
+}
+
+async function submitVertexDeferredOnServer(args: {
+    request: ReturnType<typeof toVertexDeferredRequest>
+    credential: string
+    chatId: string
+    generationId: string
+    model: string
+    preset: ModelPreset
+    arg: RequestDataArgumentExtended
+    onRequestLog: (entry: BatchRequestLog) => void
+}): Promise<Exclude<PresetBatchSubmitOutcome, { unavailable: true }>> {
+    const { request, arg } = args
+    const result = await createServerBatchJob({
+        provider: VERTEX_GEMINI_DEFERRED,
+        adapterKind: VERTEX_GEMINI_DEFERRED,
+        jobsUrl: request.url,
+        body: request.body,
+        customId: uuidv4(),
+        serviceAccountJson: args.credential,
+        chatId: args.chatId,
+        generationId: args.generationId,
+        model: args.model,
+        modelLabel: args.preset.name,
+        inputTokens: arg.generationInfo?.inputTokens,
+        outputTokens: arg.generationInfo?.outputTokens,
+        maxContext: arg.generationInfo?.maxContext,
+        escapeOutput: arg.escape === true,
+        isContinue: arg.continue === true,
+        timeoutMs: VERTEX_DEFERRED_TIMEOUT_MS,
+    })
+    const context = { url: request.url, headers: request.headers, body: JSON.stringify(request.body) }
+    const outcome: Exclude<PresetBatchSubmitOutcome, { unavailable: true }> = result.kind === 'created'
+        ? {
+            ok: true, submit: result.submit,
+            job: new ServerBatchJob(result.jobId, VERTEX_GEMINI_DEFERRED, {
+                provider: VERTEX_GEMINI_DEFERRED,
+                adapterKind: VERTEX_GEMINI_DEFERRED,
+                onRequestLog: args.onRequestLog,
+                requestLog: { batchUrl: context.url, requestHeaders: context.headers, requestBody: context.body },
+            }),
+        }
+        : result.kind === 'unavailable'
+            ? { ok: false, error: 'Gemini Deferred requires a server with Deferred support' }
+            : { ok: false, error: result.error, submit: result.submit }
+    emitServerBatchSubmitLog(outcome, args.onRequestLog, context)
     return outcome
 }
 
@@ -1318,6 +1370,8 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     const genId = arg.chatId ?? `aux-${uuidv4()}`
     const statusKind = toRequestKind(mode)
     const reportStatus = statusEnabled() && !!genId
+    const deferred = presetSelectsVertexDeferred(preset)
+    const streaming = !deferred && resolvePresetStreaming(preset, arg)
 
     // Request logging wraps the transport, so the direct path and the
     // server-side job path are recorded identically — the job path had no
@@ -1326,7 +1380,6 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // that is the key the per-message viewer looks up (alertRequestData sends
     // genInfo.generationId).
     const logSource: RequestLogSource = arg.logSource ?? (arg.previewBody ? 'preview' : toLogSource(mode))
-    const streaming = resolvePresetStreaming(preset, arg)
     const logScope = createRequestLogScope({
         category: 'llm',
         source: logSource,
@@ -1379,7 +1432,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // (chat already generating) surfaces as an error instead, since falling
     // back would double-generate. All defaults off → proxiedFetch →
     // byte-identical to the previous behavior.
-    const useServerJob = getDatabase().nodeOnlyServerSideRequests === true
+    const useServerJob = !deferred && getDatabase().nodeOnlyServerSideRequests === true
         && !tools && !arg.previewBody
     const transportFetch = useServerJob
         ? makeJobFetch({
@@ -1444,7 +1497,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // byte-identical to before.
     const cacheAuthKind = preset.profileSnapshot.auth.kind
     let cache: AdapterCacheContext | undefined
-    if (kind === 'google-gemini' && preset.promptCaching?.enabled && mode === 'model'
+    if (!deferred && kind === 'google-gemini' && preset.promptCaching?.enabled && mode === 'model'
         && (caps?.includes('cache') ?? false)
         && !tools && !arg.previewBody
         && (cacheAuthKind === 'x-goog-api-key' || cacheAuthKind === 'google-service-account')) {
@@ -1490,10 +1543,64 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // Keep the preset formatter isolated from caller-owned messages, as on the classic path.
     // Also guarded: reformater runs outside the request try below, so a throw returns
     // a graceful fail instead of propagating (mirrors the previewBody/request catches).
+    const hasDeferredToolsOrMedia = deferred && arg.formated.some((m) =>
+        m.role === 'function' || m.multimodals?.length || (m.role === 'assistant' && m.content?.includes('<tool_call>')))
     try {
         arg.formated = reformater(safeStructuredClone(arg.formated), presetFlags)
     } catch (err) {
-        return { type: 'fail', result: err instanceof Error ? err.message : String(err), model: wireModel, modelLabel: preset.name }
+        return { type: 'fail', result: err instanceof Error ? err.message : String(err), model: wireModel, modelLabel: preset.name, ...(deferred && { noRetry: true }) }
+    }
+
+    // Deferred is not a generateContent tier or a Vertex Batch operation. Once
+    // selected, all failures are terminal here, including an out-of-date server.
+    if (deferred) {
+        const fail = (result: string): requestDataResponse => ({ type: 'fail', result, model: wireModel, modelLabel: preset.name, noRetry: true })
+        try {
+            if (!isVertexGeminiBatchProvider(kind, preset.profileSnapshot.providerBaseId)
+                || preset.profileSnapshot.auth.kind !== 'google-service-account') {
+                return fail('Gemini Deferred requires Vertex AI (Gemini Native) with a Google service account')
+            }
+            if (mode !== 'model' || (!arg.previewBody && (!arg.realChatId || !arg.chatId))) {
+                return fail('Gemini Deferred is only available for main chat requests')
+            }
+            if (!arg.previewBody && (!isNodeServer || getDatabase().nodeOnlyServerSideRequests !== true)) {
+                return fail('Gemini Deferred requires active Server-Side Requests on the Node server')
+            }
+            if (preset.toolUse || hasDeferredToolsOrMedia || arg.imageResponse || arg.schema || arg.extractJson) {
+                return fail('Gemini Deferred supports plain text only, without tools, media or structured output')
+            }
+            if (preset.promptCaching?.enabled) return fail('Gemini Deferred does not support explicit prompt caching')
+            if (abortSignal?.aborted) return fail('Aborted')
+            const serviceAccountJson = credential?.apiKey
+            try {
+                if (!serviceAccountJson) throw new Error()
+                parseServiceAccountJson(serviceAccountJson)
+            } catch {
+                return fail('Gemini Deferred requires valid Google service account JSON')
+            }
+            const prepared = prepareGoogleChatRequestForDeferred(preset, arg.formated.map((m) => toAdapterMessage(m)), serviceAccountJson)
+            if (arg.previewBody) {
+                return { type: 'success', result: JSON.stringify(toVertexDeferredRequest(prepared)), model: prepared.modelId, modelLabel: preset.name }
+            }
+            // Apply the same GenerateContent body hooks as the other Gemini
+            // routes, once, then validate/convert the intercepted body.
+            const request = toVertexDeferredRequest(await interceptPresetBatchBody(prepared, preset, abortSignal))
+            return await createPresetBatchJobResponse({
+                preset, wireModel: prepared.modelId, chatId: arg.realChatId,
+                status: { report: reportStatus, genId, kind: statusKind }, abortSignal,
+                abandonAfterMs: VERTEX_DEFERRED_TIMEOUT_MS + BATCH_STATUS_ABANDON_GRACE_MS,
+                deferred: true,
+                submit: () => submitVertexDeferredOnServer({
+                    request, credential: serviceAccountJson, chatId: arg.realChatId!, generationId: genId,
+                    model: prepared.modelId, preset, arg,
+                    onRequestLog: createBatchRequestLogger({ source: logSource, genId, model: prepared.modelId, provider: VERTEX_GEMINI_DEFERRED, route: () => 'job' }),
+                }),
+            }) ?? fail('Gemini Deferred requires a server with Deferred support')
+        } catch (err) {
+            return fail(err instanceof Error ? err.message : String(err))
+        } finally {
+            void logScope.close()
+        }
     }
 
     // Expand `<tool_call>` history into structured tool turns ONLY on the active

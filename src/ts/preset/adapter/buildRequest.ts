@@ -13,6 +13,11 @@ import {
 } from './vertexEndpoint'
 
 export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPreparedRequest {
+    return applyAuth(buildUnauthenticatedRequest(ctx), ctx.preset.profileSnapshot.auth, ctx.credential)
+}
+
+/** Build wire options without auth when the durable server job owns credentials. */
+export function buildUnauthenticatedRequest(ctx: Omit<AdapterRequestContext, 'credential'>): AdapterPreparedRequest {
     const snapshot = ctx.preset.profileSnapshot
     const baseUrl = resolveEndpointUrl(snapshot, ctx.preset.userValues, ctx.serviceAccountJson)
 
@@ -66,13 +71,12 @@ export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPrepare
         url = appendQuery(url, k, v)
     }
 
-    const prepared: AdapterPreparedRequest = {
+    return {
         method: 'POST',
         url,
         headers,
         body,
     }
-    return applyAuth(prepared, snapshot.auth, ctx.credential)
 }
 
 /**

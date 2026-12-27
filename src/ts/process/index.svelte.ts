@@ -7,7 +7,9 @@ import { DBState } from '../stores.svelte';
 import { CharEmotion, selectedCharID } from "../stores.svelte";
 import { ChatTokenizer, tokenize, tokenizeNum } from "../tokenizer";
 import { language } from "../../lang";
-import { alertError, notifyError } from "../alert";
+import { alertError, notifyError, notifyInfo } from "../alert";
+import { deferredPartialWarning } from './request/requestStatusText';
+import { VERTEX_GEMINI_DEFERRED } from './request/vertexGeminiDeferred';
 import { parseChatML } from "../parser/chatML";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
 import { findCharacterbyId, getAuthorNoteDefaultText, getPersonaPrompt, getUserName, isLastCharPunctuation, trimUntilPunctuation, parseToggleSyntax, prebuiltAssetCommand } from "../util";
@@ -1753,9 +1755,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             throwError(jobResult.result)
             return false
         }
+        if (req.job.provider === VERTEX_GEMINI_DEFERRED && !abortSignal.aborted) {
+            const warning = deferredPartialWarning(jobResult.finishReason)
+            if (warning) notifyInfo(warning)
+        }
         req = {
             type: 'success',
             result: jobResult.result,
+            ...(jobResult.finishReason && { finishReason: jobResult.finishReason }),
             special: req.special,
             model: req.model,
             modelLabel: req.modelLabel,

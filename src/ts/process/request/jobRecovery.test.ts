@@ -196,6 +196,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+    if (vi.isFakeTimers()) vi.clearAllTimers()
     vi.unstubAllGlobals()
     vi.useRealTimers()
 })
@@ -436,6 +437,29 @@ describe('recoverTerminalJob', () => {
             inputTokens: 7,
             outputTokens: 3,
         })
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
+    test('recovers a partial Deferred journal with metadata and a warning outside the assistant text', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        mocks.afterReplacers.add(async (text: string) => `${text} [replaced]`)
+        const { claims } = setupServer({
+            jsonJournals: { 'job-1': JSON.stringify({
+                status: 'requires_continuation',
+                steps: [{ type: 'model_output', content: [{ type: 'text', text: '<partial>' }] }],
+                usage: { total_input_tokens: 50, total_output_tokens: 5, total_thought_tokens: 2 },
+            }) },
+        })
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred',
+            batchState: 'done', streaming: false, escapeOutput: true,
+        }) as any)
+
+        expect(chat.message[0].data).toBe(`${realEscape('<partial>')} [replaced]`)
+        expect(chat.message[0].generationInfo).toMatchObject({ inputTokens: 50, outputTokens: 7, stopReason: 'requires_continuation', truncated: true })
+        expect(mocks.notifyInfo).toHaveBeenCalledWith(expect.stringMatching(/partial response.*continuation/i))
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
     })
 
@@ -909,6 +933,8 @@ describe('recovered chat is persisted', () => {
 
 describe('recoverModelJobs', () => {
     test('one failing job does not stop the rest', async () => {
+        // The unreachable journal schedules a retry; don't leave it on the real clock.
+        vi.useFakeTimers()
         const { recovery } = await loadModules()
         const chat = makeChat()
         mocks.db.characters = [makeChar(chat)]
@@ -1046,6 +1072,8 @@ describe('recoverModelJobs', () => {
     })
 
     test('unreachable job API is a silent no-op', async () => {
+        // The pending retry must not reach the next test's fetch stub.
+        vi.useFakeTimers()
         const { recovery } = await loadModules()
         vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
         await expect(recovery.recoverModelJobs()).resolves.toBeUndefined()

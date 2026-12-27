@@ -1,5 +1,6 @@
 import { beginGeminiCacheTurn, type GeminiCacheTurn } from '../cache/geminiCacheWiring'
 import type { ModelPreset } from '../types'
+import { buildUnauthenticatedRequest } from './buildRequest'
 import {
     ModelPresetAdapterError,
     extractErrorMessage,
@@ -214,6 +215,20 @@ export async function prepareGoogleChatRequest(
         credential,
         abortSignal: options.abortSignal,
     })
+    return prepareGeminiPayload(prepared, preset, options.messages, stream, options.tools, false)
+}
+
+/** Deferred only: the server mints OAuth tokens; JSON is used here only to resolve the project. */
+export function prepareGoogleChatRequestForDeferred(
+    preset: ModelPreset, messages: AdapterChatMessage[], serviceAccountJson: string,
+): GeminiPreparedRequest {
+    return prepareGeminiPayload(buildUnauthenticatedRequest({ preset, serviceAccountJson }), preset, messages, false, undefined, true)
+}
+
+function prepareGeminiPayload(
+    prepared: AdapterPreparedRequest, preset: ModelPreset, messages: AdapterChatMessage[], stream: boolean,
+    tools: AdapterToolDef[] | undefined, retainToolFields: boolean,
+): GeminiPreparedRequest {
     // Wire invariants overwrite any customBody collisions (plan §4-5):
     //   - contents / systemInstruction → adapter owns the prompt structure
     //   - model (URL path)             → adapter selects the endpoint, not
@@ -223,7 +238,7 @@ export async function prepareGoogleChatRequest(
     const modelId = resolveWireModelId(preset, { vendorName: 'Google Gemini' })
     delete prepared.body.model
 
-    const { system, chat, systemCachePoint } = collectSystemAndChat(options.messages)
+    const { system, chat, systemCachePoint } = collectSystemAndChat(messages)
     const { contents, cacheBoundary } = toGeminiContents(chat)
     // A cachePoint carried only by system messages (cache prompt card /
     // automaticCachePoint landing on the system role) used to be dropped when
@@ -239,9 +254,9 @@ export async function prepareGoogleChatRequest(
     } else {
         delete prepared.body.systemInstruction
     }
-    if (options.tools && options.tools.length > 0) {
-        prepared.body.tools = [{ functionDeclarations: options.tools.map(toGeminiFunctionDeclaration) }]
-    } else {
+    if (tools?.length) {
+        prepared.body.tools = [{ functionDeclarations: tools.map(toGeminiFunctionDeclaration) }]
+    } else if (!retainToolFields) {
         // Tools are gated by the request, not customBody / additionalParams:
         // strip the whole tool-control surface when off so the OFF toggle is a
         // hard text-only gate (a lingering toolConfig would force/restrict calls).

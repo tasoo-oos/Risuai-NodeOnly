@@ -44,14 +44,17 @@ describe('isVertexGeminiBatchProvider', () => {
 })
 
 describe('withVertexBatchSchema', () => {
-    test('appends the Batch option and the output URI field without mutating the input', () => {
+    test('appends both tiers and the Batch output URI without mutating the input', () => {
         const field = sharedRequestTypeField()
         const schema = [field]
 
         const next = withVertexBatchSchema(schema, ...VERTEX)
 
-        expect(batchValues(next)).toEqual(['', 'flex', 'priority', 'batch'])
-        expect(next.find((f) => f.key === 'sharedRequestType')?.enum?.at(-1)).toEqual({ value: 'batch', label: 'Batch' })
+        expect(batchValues(next)).toEqual(['', 'flex', 'priority', 'batch', 'deferred'])
+        expect(next[0].enum?.at(-1)).toEqual({ value: 'deferred', label: 'Deferred' })
+        expect(next[0].description).toMatch(/global endpoint.*Server-Side Requests.*7 days.*95%.*24 hours/)
+        expect(next[0].descriptionI18n?.ko).toContain('7일')
+        expect(withVertexBatchSchema(next, ...VERTEX)).toBe(next)
         expect(field.enum?.map((o) => o.value)).toEqual(['', 'flex', 'priority'])
         expect(schema).toEqual([field])
 
@@ -97,7 +100,7 @@ describe('withVertexBatchSchema', () => {
         const already = [sharedRequestTypeField(['', 'batch'])]
         const next = withVertexBatchSchema(already, ...VERTEX)
 
-        expect(batchValues(next)).toEqual(['', 'batch'])
+        expect(batchValues(next)).toEqual(['', 'batch', 'deferred'])
         expect(next.filter((f) => f.key === VERTEX_BATCH_OUTPUT_URI_KEY)).toHaveLength(1)
         expect(already).toHaveLength(1)
     })
@@ -124,7 +127,10 @@ describe('withVertexBatchSchema', () => {
                 mapsTo: { target: 'custom', path: VERTEX_BATCH_OUTPUT_URI_KEY },
             } satisfies RegistryFieldSchema,
         ]
-        expect(withVertexBatchSchema(schema, ...VERTEX)).toBe(schema)
+        const upgraded = withVertexBatchSchema(schema, ...VERTEX)
+        expect(upgraded).toHaveLength(2)
+        expect(upgraded[1]).toBe(schema[1])
+        expect(withVertexBatchSchema(upgraded, ...VERTEX)).toBe(upgraded)
     })
 })
 
@@ -298,6 +304,7 @@ describe('bundled registry snapshot injection', () => {
             const values = batchValues(snapshot.schema)
             expect(values, id).toContain('batch')
             expect(values.filter((value) => value === 'batch'), id).toHaveLength(1)
+            expect(values.filter((value) => value === 'deferred'), id).toHaveLength(1)
             expect(snapshot.schema.filter((f) => f.key === VERTEX_BATCH_OUTPUT_URI_KEY), id).toHaveLength(1)
             expect(snapshot.uiSchema.fields.filter((f) => f.key === VERTEX_BATCH_OUTPUT_URI_KEY), id).toHaveLength(1)
             const keys = snapshot.uiSchema.fields.map((f) => f.key)
