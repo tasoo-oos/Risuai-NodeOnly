@@ -156,6 +156,8 @@ export type requestDataResponse = {
 }|{
     type: "job",
     job: ProviderRequestJob,
+    /** A provider job has no synchronous result; resolve the job first. */
+    result?: never,
     special?: {
         emotion?: string
     }
