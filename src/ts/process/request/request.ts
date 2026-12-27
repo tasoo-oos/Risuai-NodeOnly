@@ -1326,6 +1326,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // that is the key the per-message viewer looks up (alertRequestData sends
     // genInfo.generationId).
     const logSource: RequestLogSource = arg.logSource ?? (arg.previewBody ? 'preview' : toLogSource(mode))
+    const streaming = resolvePresetStreaming(preset, arg)
     const logScope = createRequestLogScope({
         category: 'llm',
         source: logSource,
@@ -1333,7 +1334,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
         generationId: genId,
         model: wireModel,
         provider: preset.profileSnapshot.providerBaseId,
-        streaming: resolvePresetStreaming(preset, arg),
+        streaming,
     })
     const proxiedFetch = makeProxiedFetch(arg.chatId, (route) => logScope.setRoute(route))
 
@@ -1391,9 +1392,9 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             outputTokens: arg.generationInfo?.outputTokens,
             maxContext: arg.generationInfo?.maxContext,
             jobKind: arg.realChatId ? 'main' : 'aux',
-            streaming: resolvePresetStreaming(preset, arg),
+            streaming,
             escapeOutput: arg.escape === true,
-            decoupledStreaming: preset.decoupledStreaming === true,
+            decoupledStreaming: streaming && preset.decoupledStreaming === true,
             isContinue: arg.continue === true,
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,

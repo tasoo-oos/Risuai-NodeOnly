@@ -99,6 +99,7 @@ function makePreset(overrides: Record<string, unknown> = {}) {
             providerBaseId: 'openai',
             modelId: 'wire-model',
             auth: { kind: 'bearer' },
+            schema: [],
         },
         ...overrides,
     }

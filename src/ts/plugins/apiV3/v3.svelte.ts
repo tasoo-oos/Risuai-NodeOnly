@@ -1650,8 +1650,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             allowPlugins?: boolean
             abortSignal?: AbortSignal
         }) => {
-            // Plugins expect a plain response even if this Model Preset runs a batch.
-            return resolveRequestJob(await requestChatDataMain({
+            const response = await requestChatDataMain({
                 formated: options.messages,
                 bias: {},
                 staticModel: options.staticModel,
@@ -1664,7 +1663,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 // explicitly with `allowPlugins: true`, accepting responsibility
                 // for avoiding provider-to-provider call loops.
                 blockPlugins: !options.allowPlugins,
-            }, options.mode, options.abortSignal ?? null), options.abortSignal)
+            }, options.mode, options.abortSignal ?? null)
+            // Plugins expect a plain response even if this Model Preset runs a batch.
+            return response?.type === 'job' ? resolveRequestJob(response, options.abortSignal) : response
         },
         sendChat: async (message: string) => {
             const conf = await getPermission('sendChat');
