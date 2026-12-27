@@ -2427,6 +2427,10 @@ export interface Message{
     isComment?:boolean
     swipes?: string[]
     swipeId?: number
+    /** Set by model-job recovery on a reply it slotted in without the live
+     *  output pipeline; cleared once that pipeline ran on the open chat
+     *  (process/recoveredReply.ts). */
+    recoveredOutputPending?: boolean
 }
 
 export interface MessageContinuationState{

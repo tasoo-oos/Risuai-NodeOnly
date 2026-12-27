@@ -165,6 +165,9 @@ describe('model-jobs', () => {
             inputTokens: 1234,
             outputTokens: 512,
             maxContext: 32768,
+            decoupledStreaming: true,
+            escapeOutput: true,
+            isContinue: false,
         })
         expect(status).toBe(200)
         const jobId = json.jobId as string
@@ -187,6 +190,9 @@ describe('model-jobs', () => {
             inputTokens: 1234,
             outputTokens: 512,
             maxContext: 32768,
+            decoupledStreaming: true,
+            escapeOutput: true,
+            isContinue: false,
         })
 
         // Header capture: upstream status + content-type mirrored on the stream.
@@ -212,7 +218,12 @@ describe('model-jobs', () => {
         const { json } = await createJob()
         const jobId = json.jobId as string
         // No reader attached — the server must consume upstream on its own.
-        await waitForStatus(base, jobId, ['done'])
+        const meta = await waitForStatus(base, jobId, ['done'])
+        // An older client did not send these flags. Omission must remain
+        // distinguishable from an explicit false for legacy recovery.
+        expect(meta.decoupledStreaming).toBeUndefined()
+        expect(meta.escapeOutput).toBeUndefined()
+        expect(meta.isContinue).toBeUndefined()
 
         const streamRes = await fetch(`${base}/api/model-jobs/${jobId}/stream`, {
             headers: { 'risu-auth': AUTH_TOKEN },
@@ -830,7 +841,7 @@ describe('model-jobs streamJob backpressure and safety', () => {
         }
     })
 
-    it('persists escapeOutput and decoupledStreaming and migrates pre-existing DBs', async () => {
+    it.each([false, true])('persists recovery flags when migrating an existing DB (earlier batch schema: %s)', async (earlierBatchSchema) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-hooks-'))
         const raw = require('better-sqlite3')
         const legacyDb = new raw(path.join(dir, 'model-jobs.db'))
@@ -848,6 +859,7 @@ describe('model-jobs streamJob backpressure and safety', () => {
                 input_tokens INTEGER,
                 output_tokens INTEGER,
                 max_context INTEGER,
+                ${earlierBatchSchema ? 'escape_output INTEGER NOT NULL DEFAULT 0, decoupled_streaming INTEGER NOT NULL DEFAULT 0,' : ''}
                 status TEXT NOT NULL,
                 upstream_status INTEGER,
                 content_type TEXT,
@@ -870,9 +882,15 @@ describe('model-jobs streamJob backpressure and safety', () => {
         const port = await listen(server)
         try {
             const legacy = store.getJob('legacy-1')
-            expect(legacy?.escapeOutput).toBeUndefined()
-            expect(legacy?.decoupledStreaming).toBeUndefined()
+            const expectedMissingFlag = earlierBatchSchema ? false : undefined
+            expect(legacy?.escapeOutput).toBe(expectedMissingFlag)
+            expect(legacy?.decoupledStreaming).toBe(expectedMissingFlag)
             expect(legacy?.isContinue).toBeUndefined()
+
+            const omitted = store.createJob({ targetUrl: `http://127.0.0.1:${port}/v1/chat`, chatId: 'chat-omitted' })
+            expect(omitted.error).toBeUndefined()
+            await omitted.runPromise
+            expect(store.getJob(omitted.jobId)?.escapeOutput).toBe(expectedMissingFlag)
 
             const created = store.createJob({
                 targetUrl: `http://127.0.0.1:${port}/v1/chat`,

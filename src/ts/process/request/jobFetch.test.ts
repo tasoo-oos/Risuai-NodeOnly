@@ -164,7 +164,8 @@ describe('makeJobFetch', () => {
         // Job creation carried the request + job metadata and the app auth header.
         const [create] = callsFor(calls, '/api/model-jobs', 'POST')
         expect((create.init?.headers as Record<string, string>)['risu-auth']).toBe('test-auth')
-        expect(JSON.parse(create.init?.body as string)).toMatchObject({
+        const body = JSON.parse(create.init?.body as string)
+        expect(body).toMatchObject({
             targetUrl: 'https://provider.example/v1/chat',
             method: 'POST',
             headers: { authorization: 'Bearer sk-x' },
@@ -180,6 +181,9 @@ describe('makeJobFetch', () => {
             streaming: true,
             timeoutMs: 60_000,
         })
+        expect(body).not.toHaveProperty('decoupledStreaming')
+        expect(body).not.toHaveProperty('escapeOutput')
+        expect(body).not.toHaveProperty('isContinue')
         // Claim is fire-and-forget after the verified-done close.
         await vi.waitFor(() => {
             expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
