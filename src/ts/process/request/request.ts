@@ -723,8 +723,10 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // "log deleted" in its per-message viewer. chatId carries genId because
     // that is the key the per-message viewer looks up (alertRequestData sends
     // genInfo.generationId).
+    const googleRateLimitRetry = isGoogleRateLimitRetryTarget(kind, preset.profileSnapshot.providerBaseId)
     const logScope = createRequestLogScope({
         category: 'llm',
+        deduplicate429Bodies: googleRateLimitRetry,
         source: arg.logSource ?? (arg.previewBody ? 'preview' : toLogSource(mode)),
         chatId: genId,
         generationId: genId,
@@ -805,7 +807,6 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // capacity is busy; re-send at a fixed interval until it clears or the
     // user stops. Wrapped outside the log scope so every attempt is recorded.
     // Other providers keep the transport unchanged.
-    const googleRateLimitRetry = isGoogleRateLimitRetryTarget(kind, preset.profileSnapshot.providerBaseId)
     const fetchImpl = googleRateLimitRetry
         ? withRateLimitRetry(loggedFetch, {
             onRetry: () => {
