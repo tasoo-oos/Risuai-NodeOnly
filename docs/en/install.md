@@ -139,6 +139,17 @@ All data (chats, characters, etc.) is stored in the Docker volume `risuai-save`.
 
 To hide public usage statistics and stop fetching them, set the server environment variable `RISU_PUBLIC_STATS_CHECK=false` and restart. Update checks are controlled separately by `RISU_UPDATE_CHECK`.
 
+### Request log retention (optional)
+
+Set the server environment variable `POCKETRISU_REQUEST_LOG_MAX_MIB` to a positive whole number of MiB. Unset or invalid values use the default of 256 MiB. For Docker Compose, add this under `services.risuai` and run `docker compose up -d`:
+
+```yaml
+environment:
+  POCKETRISU_REQUEST_LOG_MAX_MIB: "2048"  # 2 GiB
+```
+
+The budget counts request headers and request and response bodies, not the SQLite file size. Lowering or removing the setting can delete older logs at the next startup. Usage statistics are retained.
+
 
 ---
 

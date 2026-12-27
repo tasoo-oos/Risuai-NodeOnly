@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import http from 'node:http'
 import express from 'express'
 import fs from 'node:fs'
@@ -318,6 +318,40 @@ describe('clearing', () => {
         logs.clearRequestLogs()
         logs.clearUsage()
         expect(logs.queryUsage({}).total.requests).toBe(0)
+    })
+})
+
+describe('request log budget environment variable', () => {
+    const key = 'POCKETRISU_REQUEST_LOG_MAX_MIB'
+    const MiB = 1024 * 1024
+    afterEach(() => { vi.unstubAllEnvs() })
+
+    it.each([undefined, '', '0', '-1', '1.5', '2GiB', '1e3', '8589934592'])('uses 256 MiB for %s', value => {
+        vi.stubEnv(key, value)
+        logs.close()
+        logs = createRequestLogs({ saveDir: tmpDir })
+        expect(logs.storageStats().maxTotalBytes).toBe(256 * MiB)
+    })
+
+    it('accepts 2 GiB without 32-bit overflow and applies a smaller budget on restart', () => {
+        vi.stubEnv(key, '2048')
+        logs.close()
+        logs = createRequestLogs({ saveDir: tmpDir, minRows: 1, rotateEveryNRows: 1 })
+        logs.addRequestLogBatch([entry({ requestBody: 'x'.repeat(MiB) }), entry({ model: 'newest' })])
+        expect(logs.storageStats()).toMatchObject({ maxTotalBytes: 2048 * MiB, maxPluginBytes: 32 * MiB, requestCount: 2 })
+        vi.stubEnv(key, '1')
+        expect(logs.storageStats().maxTotalBytes).toBe(2048 * MiB)
+        logs.close()
+        logs = createRequestLogs({ saveDir: tmpDir, minRows: 1 })
+        expect(logs.storageStats()).toMatchObject({ maxTotalBytes: MiB, requestCount: 1, usageCount: 2 })
+        expect(logs.queryRequestLogs({})[0].model).toBe('newest')
+    })
+
+    it('respects an explicit byte budget over the environment', () => {
+        vi.stubEnv(key, '2048')
+        logs.close()
+        logs = createRequestLogs({ saveDir: tmpDir, maxTotalBytes: 12345 })
+        expect(logs.storageStats().maxTotalBytes).toBe(12345)
     })
 })
 

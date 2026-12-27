@@ -54,6 +54,13 @@ const SOURCES = [
 ];
 
 // ─── Pure helpers ────────────────────────────────────────────────────────────
+function requestLogBudgetBytes(value) {
+    const mib = value?.trim();
+    if (!mib || !/^\d+$/.test(mib)) return MAX_TOTAL_BYTES;
+    const bytes = Number(mib) * 1024 * 1024;
+    return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : MAX_TOTAL_BYTES;
+}
+
 function truncateBody(value, maxBytes) {
     if (typeof value !== 'string') return { text: value, truncated: false };
     if (Buffer.byteLength(value, 'utf8') <= maxBytes) return { text: value, truncated: false };
@@ -249,7 +256,7 @@ function createRequestLogs(opts = {}) {
         }
     }
 
-    const maxTotalBytes = opts.maxTotalBytes ?? MAX_TOTAL_BYTES;
+    const maxTotalBytes = opts.maxTotalBytes ?? requestLogBudgetBytes(process.env.POCKETRISU_REQUEST_LOG_MAX_MIB);
     const maxPluginBytes = opts.maxPluginBytes ?? MAX_PLUGIN_BYTES;
     const minRows = opts.minRows ?? MIN_ROWS;
     const rotateEvery = opts.rotateEveryNRows ?? ROTATE_EVERY_N_ROWS;
