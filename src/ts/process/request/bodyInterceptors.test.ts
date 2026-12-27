@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
-import { interceptBody, withPresetInterceptors, type BodyInterceptor } from './bodyInterceptors'
+import { interceptBody, interceptPresetBody, withPresetInterceptors, type BodyInterceptor } from './bodyInterceptors'
 import type { ResolvedModelProfileSnapshot } from 'src/ts/preset/types'
 
 function hook(callback: BodyInterceptor['callback'], nativeBody?: BodyInterceptor['nativeBody']): BodyInterceptor {
@@ -101,5 +101,47 @@ describe('body interceptor compatibility', () => {
             .rejects.toMatchObject({ name: 'AbortError' })
         expect(next).not.toHaveBeenCalled()
         expect(send).not.toHaveBeenCalled()
+    })
+})
+
+describe('preset batch body interceptors', () => {
+    test('hooks edit a copy of the provider body with the same rules and tag as ordinary presets', async () => {
+        const body = {
+            model: 'demo', tools: [{ name: 'allowed' }], vendor: { token: 'secret' },
+            contents: [{ text: 'Hi' }],
+        }
+        // Native format is irrelevant to preset bodies, including batch turns.
+        const edit = vi.fn(async input => {
+            input.model = 'other'
+            input.tools.length = 0
+            input.contents[0].text = 'edited'
+            input.vendor = { token: 'other' }
+            return JSON.stringify(input)
+        })
+        const next = vi.fn(async input => ({ ...input, temperature: 0.25 }))
+        const out = await interceptPresetBody(body, profile, [hook(edit, 'text'), hook(next)])
+        expect(edit).toHaveBeenCalledTimes(1)
+        expect(next).toHaveBeenCalledExactlyOnceWith({
+            model: 'demo', tools: [{ name: 'allowed' }], contents: [{ text: 'edited' }],
+        }, 'preset_google-gemini')
+        expect(out).toEqual({ ...body, contents: [{ text: 'edited' }], temperature: 0.25 })
+        expect(body.contents[0].text).toBe('Hi')
+    })
+
+    test('no hooks or invalid replacements leave the original provider body untouched', async () => {
+        const body = { model: 'demo' }
+        expect(await interceptPresetBody(body, profile, [])).toBe(body)
+        expect(await interceptPresetBody(body, profile, [
+            hook(async () => 'not json'), hook(async () => ['array']),
+        ])).toBe(body)
+    })
+
+    test('an abort during a batch hook prevents the body being returned or later hooks running', async () => {
+        const controller = new AbortController()
+        const next = vi.fn()
+        await expect(interceptPresetBody(JSON.parse(raw), profile, [
+            hook(async body => { controller.abort(); return body }), hook(next),
+        ], controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+        expect(next).not.toHaveBeenCalled()
     })
 })

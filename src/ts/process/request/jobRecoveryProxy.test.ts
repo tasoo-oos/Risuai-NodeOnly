@@ -39,9 +39,6 @@ vi.mock('src/ts/log', () => ({
     // client id onto the entry.
     getClientId: vi.fn(() => 'test'),
 }))
-vi.mock('src/ts/parser/parser.svelte', () => ({
-    risuEscape: (t: string) => t,
-}))
 vi.mock('src/ts/plugins/plugins.svelte', () => ({
     pluginV2: { replacerafterRequest: new Set() },
 }))

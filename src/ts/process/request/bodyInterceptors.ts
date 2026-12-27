@@ -73,6 +73,20 @@ export async function interceptBody(
     return body
 }
 
+// Batch transports wrap the provider body before dispatch. Run the same hooks
+// and protections as ordinary presets on that body, after routing but before
+// wrapping it, so browser and server jobs both send and log the edited body.
+export async function interceptPresetBody(
+    body: Body, profile: ResolvedModelProfileSnapshot, hooks: readonly BodyInterceptor[],
+    signal?: AbortSignal | null,
+): Promise<Body> {
+    signal?.throwIfAborted()
+    if (!hooks.length) return body
+    const encoded = JSON.stringify(body)
+    const edited = await interceptBody(encoded, 'preset_' + profile.adapterKind, hooks, signal, profile)
+    return edited === encoded ? body : readObject(edited) ?? body
+}
+
 // Wrap the logger, so both a job and its possible direct fallback use the
 // same edited body. Token exchange and cache maintenance use separate fetches.
 export function withPresetInterceptors(

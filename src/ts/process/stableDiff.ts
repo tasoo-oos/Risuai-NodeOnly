@@ -1,7 +1,7 @@
 import { replaceThoughtBlocks } from "../parser/thoughts"
 import { get } from "svelte/store"
 import { getDatabase, type character } from "../storage/database.svelte"
-import { requestChatData } from "./request/request"
+import { requestChatData, resolveRequestJob } from "./request/request"
 import { alertError, notifyError } from "../alert"
 import { fetchNative, globalFetch, readImage } from "../globalApi.svelte"
 import { recordRequestLog } from "../requestLog"
@@ -47,7 +47,7 @@ export async function stableDiff(currentChar:character,prompt:string){
         },
     ]
 
-    const rq = await requestChatData({
+    const rq = await resolveRequestJob(await requestChatData({
         formated: promptbody,
         currentChar: currentChar,
         temperature: 0.2,
@@ -55,7 +55,7 @@ export async function stableDiff(currentChar:character,prompt:string){
         bias: {},
         useStreaming: false,
         noMultiGen: true
-    }, 'submodel')
+    }, 'submodel'))
 
 
     if(rq.type === 'fail'){

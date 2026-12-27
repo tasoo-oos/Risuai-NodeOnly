@@ -31,6 +31,7 @@ import { processScriptFull, type ScriptMode } from "src/ts/process/scripts";
 import { getModelInfo } from "src/ts/model/modellist";
 import type { ModelModeExtended } from "src/ts/process/request/shared";
 import { requestChatDataMain } from "src/ts/process/request/request";
+import { resolveRequestJob } from "src/ts/process/request/providerJob";
 import type { OpenAIChat } from "src/ts/process/index.svelte";
 import { getModuleLorebooks } from "src/ts/process/modules";
 import { hydratePluginCharacterSnapshot, hydratePluginDatabaseSnapshot, restorePluginCharacterManifest } from "../pluginCharacterSnapshot";
@@ -1649,7 +1650,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             allowPlugins?: boolean
             abortSignal?: AbortSignal
         }) => {
-            return requestChatDataMain({
+            // Plugins expect a plain response even if this Model Preset runs a batch.
+            return resolveRequestJob(await requestChatDataMain({
                 formated: options.messages,
                 bias: {},
                 staticModel: options.staticModel,
@@ -1662,7 +1664,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 // explicitly with `allowPlugins: true`, accepting responsibility
                 // for avoiding provider-to-provider call loops.
                 blockPlugins: !options.allowPlugins,
-            }, options.mode, options.abortSignal ?? null)
+            }, options.mode, options.abortSignal ?? null), options.abortSignal)
         },
         sendChat: async (message: string) => {
             const conf = await getPermission('sendChat');

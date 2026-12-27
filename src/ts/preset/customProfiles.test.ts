@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+    buildFragmentFromSnapshot,
     buildProfileFragment,
     CUSTOM_ID_PREFIX,
     CUSTOM_REGISTRY_ID,
@@ -10,7 +11,9 @@ import {
     type ProfileFragment,
 } from './customProfiles'
 import type { BaseProviderDefinition, ModelProfile, RegistryCache } from './types'
-import { loadBundledRegistry } from './registry'
+import { loadBundledRegistry, resolveSnapshot } from './registry'
+import { isAnthropicBatchProvider } from './registry/anthropicBatchTier'
+import { isVertexGeminiBatchProvider } from './registry/vertexBatchTier'
 
 function makeBaseProvider(): BaseProviderDefinition {
     return {
@@ -214,5 +217,42 @@ describe('removeCustomProfile', () => {
         removeCustomProfile(cache, `${CUSTOM_ID_PREFIX}a`)
         const reg = cache.registries[CUSTOM_REGISTRY_ID]
         expect(reg.baseProviders![`${CUSTOM_ID_PREFIX}mybase`]).toBeDefined()
+    })
+})
+
+describe('buildFragmentFromSnapshot batch tier', () => {
+    function enumValues(fragment: ProfileFragment, key: string): unknown[] | undefined {
+        return fragment.profile.schema?.find((f) => f.key === key)?.enum?.map((o) => o.value)
+    }
+
+    it('drops the injected Anthropic Batch service tier, which a custom provider cannot serve', () => {
+        const snapshot = resolveSnapshot(loadBundledRegistry(), 'anthropic:sonnet-46')
+        expect(snapshot.schema.find((f) => f.key === 'service_tier')?.enum?.map((o) => o.value)).toContain('batch')
+        const fragment = buildFragmentFromSnapshot(snapshot, 'Mine', 1)
+        expect(enumValues(fragment, 'service_tier')).toEqual(['auto', 'standard_only'])
+        // The snapshot the preset still uses is untouched.
+        expect(snapshot.schema.find((f) => f.key === 'service_tier')?.enum?.map((o) => o.value)).toContain('batch')
+
+        const cache: RegistryCache = { schemaVersion: 4, registries: {} }
+        const { profileId } = importFragment(cache, fragment, 2)
+        const imported = resolveSnapshot(cache, profileId)
+        expect(isAnthropicBatchProvider(imported.adapterKind, imported.providerBaseId)).toBe(false)
+        expect(imported.schema.find((f) => f.key === 'service_tier')?.enum?.map((o) => o.value)).not.toContain('batch')
+    })
+
+    it('drops the Vertex Batch option and the output URI field from schema and uiSchema', () => {
+        const snapshot = resolveSnapshot(loadBundledRegistry(), 'vertex-gemini-native:gemini-25-flash')
+        expect(snapshot.uiSchema.fields.some((f) => f.key === 'batchOutputUri')).toBe(true)
+        const fragment = buildFragmentFromSnapshot(snapshot, 'Mine', 1)
+        expect(enumValues(fragment, 'sharedRequestType')).toEqual(['', 'flex', 'priority'])
+        expect(fragment.profile.schema?.some((f) => f.key === 'batchOutputUri')).toBe(false)
+        expect(fragment.profile.uiSchema?.fields.some((f) => f.key === 'batchOutputUri')).toBe(false)
+        expect(snapshot.schema.some((f) => f.key === 'batchOutputUri')).toBe(true)
+
+        const cache: RegistryCache = { schemaVersion: 4, registries: {} }
+        const { profileId } = importFragment(cache, fragment, 2)
+        const imported = resolveSnapshot(cache, profileId)
+        expect(isVertexGeminiBatchProvider(imported.adapterKind, imported.providerBaseId)).toBe(false)
+        expect(imported.schema.find((f) => f.key === 'sharedRequestType')?.enum?.map((o) => o.value)).not.toContain('batch')
     })
 })

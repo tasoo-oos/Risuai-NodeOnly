@@ -1204,6 +1204,8 @@ if (interceptor) {
 }
 ```
 
+For a batch request (Anthropic Message Batches or Vertex batch prediction), the callback receives the provider request body before it is wrapped into the batch, once per submitted batch turn.
+
 ### Plugin Lifecycle
 
 #### Cleanup on Unload

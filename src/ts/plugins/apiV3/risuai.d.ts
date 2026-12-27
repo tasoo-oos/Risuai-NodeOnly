@@ -2150,6 +2150,8 @@ interface RisuaiPluginAPI {
      * For presets, the type is preset_openai-compatible, preset_anthropic-messages
      * or preset_google-gemini. An internal transport fallback reuses the edited body.
      * Headers and the request URL are never callback arguments.
+     * For a Model Preset batch, callbacks receive the provider request body on
+     * each turn before wrapping, not the batch envelope or polling requests.
      *
      * @param callback - Return the modified body. A thrown callback is skipped without replay.
      * @param options - Set nativeBody to 'json' for parsed native JSON objects. Defaults to 'text'.

@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { tooltip } from "src/ts/gui/tooltip";
-import { requestChatData } from "src/ts/process/request/request";
+    import { tooltip } from "src/ts/gui/tooltip";
+    import { requestChatData, resolveRequestJob } from "src/ts/process/request/request";
     import { doingChat, type OpenAIChat } from "../../ts/process/index.svelte";
     import { syncDoingChat } from "../../ts/process/generationState";
     import { setDatabase, type character, type Message, type Database } from "../../ts/storage/database.svelte";
@@ -97,25 +97,29 @@ import { requestChatData } from "src/ts/process/request/request";
             progressChaId = startChaId
             progressChatId = startChatId
             progressChatPage = startChatPage
-            abortController = new AbortController()
-            const myController = abortController
+            // Per-run controller: a batch job can outlive this run, and a newer
+            // run replaces the component-level controller.
+            const runController = new AbortController()
+            abortController = runController
             requestChatData({
                 formated: promptbody,
                 bias: {},
                 currentChar : currentChar as character
-            }, 'submodel', myController.signal).then(rq2=>{
-                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress && !myController.signal.aborted){
+            }, 'submodel', runController.signal).then(async rq2=>{
+                const response = await resolveRequestJob(rq2, runController.signal)
+                if(response.type === 'success' && progress && abortController === runController && !runController.signal.aborted){
                     const liveChar = DBState.db.characters[$selectedCharID]
                     const liveChat = liveChar?.chats?.[liveChar.chatPage]
                     if(liveChar?.chaId === startChaId && liveChat?.id === startChatId && liveChar?.chatPage === startChatPage){
-                        const suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
+                        const suggestMessagesNew = response.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
                         liveChat.suggestMessages = suggestMessagesNew
                         suggestMessages = suggestMessagesNew
                     }
                 }
-                if (abortController === myController) progress = false
             }).catch(() => {
-                if (abortController === myController) progress = false
+                // Leave existing suggestions unchanged if the request rejects.
+            }).finally(() => {
+                if(abortController === runController) progress = false
             })
             }
     })
@@ -133,7 +137,12 @@ import { requestChatData } from "src/ts/process/request/request";
         }
     }
 
-    onDestroy(unsub)
+    onDestroy(() => {
+        unsub()
+        // A batch-backed run must not outlive the component (and write into
+        // whatever chat is selected by then).
+        abortController?.abort()
+    })
 
     $effect.pre(() => {
         $selectedCharID
@@ -218,4 +227,3 @@ import { requestChatData } from "src/ts/process/request/request";
         100% { transform: rotate(360deg); }
     }
 </style>
-
