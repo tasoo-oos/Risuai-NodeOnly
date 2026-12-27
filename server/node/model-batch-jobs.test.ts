@@ -534,24 +534,30 @@ describe('model-jobs batch regression cases', () => {
         }
     })
 
-    it('discards a result that arrives while a cancel is in flight', async () => {
+    it('wakes a stalled result body on Stop and discards a late response', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-batch-read-cancel-'))
         const batchUrl = 'https://api.anthropic.test/v1/messages/batches'
         let resultsStarted!: () => void
         const started = new Promise<void>((resolve) => { resultsStarted = resolve })
-        let resolveResults!: (value: Response) => void
-        const resultsResponse = new Promise<Response>((resolve) => { resolveResults = resolve })
+        let resolveResults!: (value: string) => void
+        const resultsBody = new Promise<string>((resolve) => { resolveResults = resolve })
+        let resultSignal: AbortSignal | null | undefined
         const store = createModelJobs({
             saveDir: dir,
             batchPollMs: 10,
-            fetchImpl: (async (input: RequestInfo | URL) => {
+            fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
                 const url = String(input)
                 if (url === batchUrl) return json({ id: 'batch_late' })
                 if (url === `${batchUrl}/batch_late`) return json({ processing_status: 'ended' })
                 if (url === `${batchUrl}/batch_late/cancel`) return json({})
                 if (url === `${batchUrl}/batch_late/results`) {
-                    resultsStarted()
-                    return resultsResponse
+                    resultSignal = init?.signal
+                    const response = text('')
+                    response.text = () => {
+                        resultsStarted()
+                        return resultsBody
+                    }
+                    return response
                 }
                 throw new Error(`unexpected ${url}`)
             }) as typeof fetch,
@@ -568,13 +574,15 @@ describe('model-jobs batch regression cases', () => {
                 body: JSON.stringify({ requests: [{ custom_id: 'cid', params: {} }] }),
             })
             await started
-            // Cancel while the results download is awaiting its response.
+            // Cancel while the results download is awaiting its body.
             expect(store.cancelBatchJob(created.jobId)).toMatchObject({ cancelling: true })
-            resolveResults(text(`${JSON.stringify({
+            const job = await waitFor(store, created.jobId, ['aborted'], 1000)
+            expect(resultSignal?.aborted).toBe(true)
+            resolveResults(`${JSON.stringify({
                 custom_id: 'cid',
                 result: { type: 'succeeded', message: { type: 'message', content: [{ type: 'text', text: 'too late' }] } },
-            })}\n`))
-            const job = await waitFor(store, created.jobId, ['aborted'], 5000)
+            })}\n`)
+            await new Promise((resolve) => setTimeout(resolve, 0))
             expect(job.batchCancelRequested).toBe(true)
             expect(fs.statSync(store.journalPath(created.jobId)).size).toBe(0)
         } finally {

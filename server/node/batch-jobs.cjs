@@ -69,26 +69,38 @@ function isTransientStatus(status) {
 }
 
 // One HTTP exchange: buffers the body (provider batch payloads are small
-// JSON/JSONL documents) and normalizes transport failures to transient.
+// JSON/JSONL documents) and normalizes transport failures to transient. The
+// runner's signal bounds both awaits, even if a fetch wrapper ignores abort.
 async function request(fetchImpl, url, init) {
+    const signal = init.signal;
     let response;
-    try {
+    let onAbort;
+    async function exchange() {
         response = await fetchImpl(url, init);
-    } catch (error) {
-        throw new BatchRequestError(`Batch request failed: ${errorText(error)}`, {
-            transient: true,
-            url,
-        });
+        signal?.throwIfAborted();
+        return response.text();
     }
     let text;
     try {
-        text = await response.text();
+        signal?.throwIfAborted();
+        if (signal) {
+            const aborted = new Promise((_, reject) => {
+                onAbort = () => reject(signal.reason);
+                signal.addEventListener('abort', onAbort, { once: true });
+            });
+            text = await Promise.race([exchange(), aborted]);
+        } else {
+            text = await exchange();
+        }
     } catch (error) {
-        throw new BatchRequestError(`Batch response read failed: ${errorText(error)}`, {
+        const stage = response ? 'response read' : 'request';
+        throw new BatchRequestError(`Batch ${stage} failed: ${errorText(error)}`, {
             transient: true,
             url,
-            status: response.status,
+            status: response?.status,
         });
+    } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
     }
     return {
         response,
@@ -158,12 +170,13 @@ function createAnthropicBatchAdapter(config) {
         provider: 'anthropic',
         timeoutMessage: 'Anthropic batch request timed out',
 
-        async submit() {
+        async submit(signal) {
             const startedAt = now();
             const result = await request(fetchImpl, batchBase, {
                 method: 'POST',
                 headers,
                 body: config.body,
+                signal,
             });
             const log = {
                 ...result.log,
@@ -194,9 +207,9 @@ function createAnthropicBatchAdapter(config) {
             return { ref: { batchId: payload.id }, log };
         },
 
-        async poll(ref) {
+        async poll(ref, signal) {
             const url = statusUrl(ref);
-            const result = await request(fetchImpl, url, { method: 'GET', headers });
+            const result = await request(fetchImpl, url, { method: 'GET', headers, signal });
             if (!result.response.ok) throw httpError(url, result.response, result.text);
             const payload = parseJson(result.text, url, result.log);
             if (!isRecord(payload) || typeof payload.processing_status !== 'string') {
@@ -217,9 +230,9 @@ function createAnthropicBatchAdapter(config) {
             return { kind: 'running', message: `Anthropic batch ${status}`, log: result.log };
         },
 
-        async readResult(ref) {
+        async readResult(ref, _payload, signal) {
             const url = `${statusUrl(ref)}/results`;
-            const result = await request(fetchImpl, url, { method: 'GET', headers });
+            const result = await request(fetchImpl, url, { method: 'GET', headers, signal });
             if (!result.response.ok) throw httpError(url, result.response, result.text);
             const log = { ...result.log };
             // The body is the answer, which the caller stores in the journal —
@@ -258,12 +271,13 @@ function createAnthropicBatchAdapter(config) {
             return { kind: 'failed', message: 'No Anthropic batch result found', log };
         },
 
-        async cancel(ref) {
+        async cancel(ref, signal) {
             const url = `${statusUrl(ref)}/cancel`;
             const result = await request(fetchImpl, url, {
                 method: 'POST',
                 headers,
                 body: '{}',
+                signal,
             });
             if (result.response.ok || result.response.status === 400
                 || result.response.status === 404 || result.response.status === 409) {
@@ -320,6 +334,10 @@ function comparePredictionFiles(a, b) {
 
 function isDotSegment(segment) {
     return segment === '.' || segment === '..';
+}
+
+function hasRejectedGcsPrefix(prefix) {
+    return /[?#[\]*\x00-\x1f\x7f]/.test(prefix) || prefix.split('/').some(isDotSegment);
 }
 
 function isValidVertexJobName(name) {
@@ -445,8 +463,8 @@ function createVertexBatchAdapter(config) {
     const getToken = config.getToken;
     const invalidateToken = typeof config.invalidateToken === 'function' ? config.invalidateToken : () => {};
 
-    async function authHeaders(extra) {
-        const token = await getToken();
+    async function authHeaders(signal, extra) {
+        const token = await getToken(signal);
         return { Authorization: `Bearer ${token}`, ...extra };
     }
 
@@ -472,25 +490,27 @@ function createVertexBatchAdapter(config) {
         return `${apiRoot}/${ref.jobName}`;
     }
 
-    return {
+    const adapter = {
         provider: 'vertex-gemini',
         timeoutMessage: 'Vertex batch request timed out',
 
-        async submit() {
+        async submit(signal) {
             const startedAt = now();
-            const uploadHeaders = await authHeaders({ 'Content-Type': 'application/jsonl' });
+            const uploadHeaders = await authHeaders(signal, { 'Content-Type': 'application/jsonl' });
             const upload = await vertexRequest(uploadObjectUrl(output.bucket, inputName), {
                 method: 'POST',
                 headers: uploadHeaders,
                 body: vertexBatchInputLine(config.body),
+                signal,
             });
             if (!upload.response.ok) throw httpError(upload.log.url, upload.response, upload.text);
 
-            const createHeaders = await authHeaders({ 'Content-Type': 'application/json' });
+            const createHeaders = await authHeaders(signal, { 'Content-Type': 'application/json' });
             const created = await vertexRequest(jobsUrl, {
                 method: 'POST',
                 headers: createHeaders,
                 body: JSON.stringify(createBody),
+                signal,
             });
             const log = {
                 ...created.log,
@@ -515,10 +535,10 @@ function createVertexBatchAdapter(config) {
             return { ref: { jobName }, log };
         },
 
-        async poll(ref) {
+        async poll(ref, signal) {
             const url = statusUrl(ref);
-            const headers = await authHeaders();
-            const result = await vertexRequest(url, { method: 'GET', headers });
+            const headers = await authHeaders(signal);
+            const result = await vertexRequest(url, { method: 'GET', headers, signal });
             if (!result.response.ok) throw httpError(url, result.response, result.text);
             const payload = parseJson(result.text, url, result.log);
             if (!isRecord(payload)) {
@@ -534,12 +554,20 @@ function createVertexBatchAdapter(config) {
                 case 'JOB_STATE_SUCCEEDED':
                 case 'JOB_STATE_PARTIALLY_SUCCEEDED':
                     return { kind: 'succeeded', payload, log: result.log };
-                case 'JOB_STATE_FAILED':
+                case 'JOB_STATE_FAILED': {
+                    // Vertex may only report the useful error in the output
+                    // row. Never replace the original failure with a probe
+                    // error, missing row, or even a successful prediction.
+                    try {
+                        const output = await adapter.readResult(ref, payload, signal);
+                        if (output.kind === 'failed') return output;
+                    } catch { /* best effort, no retry */ }
                     return {
                         kind: 'failed',
                         message: jobErrorMessage(payload.error) || 'Vertex batch job failed',
                         log: result.log,
                     };
+                }
                 case 'JOB_STATE_CANCELLED':
                     return { kind: 'canceled', log: result.log };
                 case 'JOB_STATE_EXPIRED': {
@@ -560,7 +588,7 @@ function createVertexBatchAdapter(config) {
             }
         },
 
-        async readResult(ref, payload) {
+        async readResult(ref, payload, signal) {
             const startedAt = now();
             const fallback = joinGcsPath(objectBase, 'output');
             let directory = fallback;
@@ -571,7 +599,8 @@ function createVertexBatchAdapter(config) {
                 const match = /^gs:\/\/([^/]+)\/(.+)$/.exec(info.trim());
                 if (match && match[1] === output.bucket) {
                     const reported = match[2].replace(/\/$/, '');
-                    if (reported === fallback || reported.startsWith(`${fallback}/`)) directory = reported;
+                    if (!hasRejectedGcsPrefix(reported)
+                        && (reported === fallback || reported.startsWith(`${fallback}/`))) directory = reported;
                 }
             }
 
@@ -579,8 +608,8 @@ function createVertexBatchAdapter(config) {
             let pageToken;
             for (let page = 0; page < MAX_LIST_PAGES; page++) {
                 const url = listObjectsUrl(output.bucket, `${directory}/`, pageToken);
-                const headers = await authHeaders();
-                const listed = await vertexRequest(url, { method: 'GET', headers });
+                const headers = await authHeaders(signal);
+                const listed = await vertexRequest(url, { method: 'GET', headers, signal });
                 if (!listed.response.ok) throw httpError(url, listed.response, listed.text);
                 const listPayload = parseJson(listed.text, url, listed.log);
                 const items = isRecord(listPayload) && Array.isArray(listPayload.items) ? listPayload.items : [];
@@ -597,8 +626,8 @@ function createVertexBatchAdapter(config) {
 
             for (const name of names.sort(comparePredictionFiles)) {
                 const url = downloadObjectUrl(output.bucket, name);
-                const headers = await authHeaders();
-                const downloaded = await vertexRequest(url, { method: 'GET', headers });
+                const headers = await authHeaders(signal);
+                const downloaded = await vertexRequest(url, { method: 'GET', headers, signal });
                 if (!downloaded.response.ok) throw httpError(url, downloaded.response, downloaded.text);
                 const parsed = parsePredictionLines(downloaded.text);
                 if (parsed) {
@@ -616,7 +645,7 @@ function createVertexBatchAdapter(config) {
                 }
             }
             return {
-                kind: 'failed',
+                kind: 'missing',
                 message: 'No Vertex batch result found',
                 log: {
                     url: statusUrl(ref),
@@ -627,10 +656,10 @@ function createVertexBatchAdapter(config) {
             };
         },
 
-        async cancel(ref) {
+        async cancel(ref, signal) {
             const url = `${statusUrl(ref)}:cancel`;
-            const headers = await authHeaders({ 'Content-Type': 'application/json' });
-            const result = await vertexRequest(url, { method: 'POST', headers, body: '{}' });
+            const headers = await authHeaders(signal, { 'Content-Type': 'application/json' });
+            const result = await vertexRequest(url, { method: 'POST', headers, body: '{}', signal });
             if (result.response.ok || result.response.status === 400
                 || result.response.status === 404 || result.response.status === 409) {
                 return;
@@ -638,6 +667,7 @@ function createVertexBatchAdapter(config) {
             throw httpError(url, result.response, result.text);
         },
     };
+    return adapter;
 }
 
 // --- Google service-account access tokens ----------------------------------
@@ -694,7 +724,8 @@ function createGoogleTokenProvider(config) {
     let cached;
     let inflight;
 
-    async function exchange() {
+    async function exchange(signal) {
+        signal?.throwIfAborted();
         const nowSec = Math.floor(now() / 1000);
         const header = { alg: 'RS256', typ: 'JWT' };
         if (serviceAccount.privateKeyId) header.kid = serviceAccount.privateKeyId;
@@ -721,6 +752,7 @@ function createGoogleTokenProvider(config) {
         }
         const result = await request(fetchImpl, serviceAccount.tokenUri, {
             method: 'POST',
+            signal,
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
                 Accept: 'application/json',
@@ -763,10 +795,10 @@ function createGoogleTokenProvider(config) {
         return cached.token;
     }
 
-    async function getToken() {
+    async function getToken(signal) {
         if (cached && cached.expiresAtMs - now() > 60_000) return cached.token;
         if (!inflight) {
-            inflight = exchange().finally(() => {
+            inflight = exchange(signal).finally(() => {
                 inflight = undefined;
             });
         }
@@ -789,5 +821,7 @@ module.exports = {
     createAnthropicBatchAdapter,
     createVertexBatchAdapter,
     createGoogleTokenProvider,
+    hasRejectedGcsPrefix,
+    isValidVertexJobName,
     parseServiceAccountJson,
 };

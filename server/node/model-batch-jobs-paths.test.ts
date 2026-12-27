@@ -181,14 +181,16 @@ describe('model-jobs batch runner paths', () => {
         credential: string | null
         cancelRequestedAt?: number
         createdAt?: number
+        targetOrigin?: string
     }) {
-        createModelJobs({ saveDir, fetchImpl: fakeFetch([]).fetchImpl }).close()
-        const db = new Database(path.join(saveDir, 'model-jobs.db'))
+        const dbPath = path.join(saveDir, 'model-jobs.db')
+        if (!fs.existsSync(dbPath)) createModelJobs({ saveDir, fetchImpl: fakeFetch([]).fetchImpl }).close()
+        const db = new Database(dbPath)
         try {
             db.prepare(`INSERT INTO model_jobs
                 (id, chat_id, generation_id, adapter_kind, kind, streaming, status, created_at, job_type,
-                 batch_provider, batch_state, batch_message, batch_meta, batch_credential, batch_cancel_requested_at)
-                VALUES (?, ?, 'gen', ?, 'main', 0, 'running', ?, 'batch', ?, 'running', 'running', ?, ?, ?)`)
+                 batch_provider, batch_state, batch_message, batch_meta, batch_credential, batch_cancel_requested_at, target_origin)
+                VALUES (?, ?, 'gen', ?, 'main', 0, 'running', ?, 'batch', ?, 'running', 'running', ?, ?, ?, ?)`)
                 .run(
                     row.id,
                     `chat-${row.id}`,
@@ -198,6 +200,7 @@ describe('model-jobs batch runner paths', () => {
                     JSON.stringify(row.meta),
                     row.credential,
                     row.cancelRequestedAt ?? null,
+                    row.targetOrigin ?? null,
                 )
         } finally {
             db.close()
@@ -211,6 +214,18 @@ describe('model-jobs batch runner paths', () => {
         deadlineAt: Date.now() + 60 * 60_000,
         batchUrl: BATCH_URL,
         ref: { batchId },
+        log: {},
+    })
+
+    const vertexMeta = (apiRoot = API_ROOT) => ({
+        provider: 'vertex-gemini',
+        customId: 'cid',
+        timeoutMs: 60 * 60_000,
+        apiRoot,
+        jobsUrl: `${apiRoot}/projects/p/locations/us-central1/batchPredictionJobs`,
+        modelPath: 'publishers/google/models/gemini-test',
+        output: { bucket: 'test-bucket', prefix: 'prefix' },
+        ref: { jobName: JOB_NAME },
         log: {},
     })
 
@@ -282,26 +297,25 @@ describe('model-jobs batch runner paths', () => {
         expect(store.getJob(created.jobId).batchState).toBe('cancel-requested')
     })
 
-    it('remembers a Stop that lands while a poll request is in flight', async () => {
+    it('wakes a stalled poll request immediately for Stop', async () => {
         const saveDir = tempDir('wake-pending')
         let polls = 0
-        let releasePoll!: () => void
-        const pollGate = new Promise<void>((resolve) => { releasePoll = resolve })
-        const { fetchImpl, count } = fakeFetch([
+        const { fetchImpl, calls, count } = fakeFetch([
             [is(BATCH_URL), () => json({ id: 'batch_pending' })],
             [is(`${BATCH_URL}/batch_pending/cancel`), () => json({})],
-            [is(`${BATCH_URL}/batch_pending`), async () => {
+            [is(`${BATCH_URL}/batch_pending`), () => {
                 polls += 1
-                if (polls === 1) await pollGate
-                return json({ processing_status: 'in_progress' })
+                if (polls === 1) return new Promise<Response>(() => {})
+                return json({ processing_status: 'ended' })
             }],
         ])
         const store = makeStore(saveDir, fetchImpl, { batchPollMs: 60_000 })
         const created = await store.createBatchJob(anthropicArgs('chat-wake-pending'))
         await waitUntil(() => polls === 1, 'poll in flight')
         store.cancelBatchJob(created.jobId)
-        releasePoll()
-        await waitUntil(() => count(`${BATCH_URL}/batch_pending/cancel`) === 1, 'cancel delivery', 1000)
+        await waitFor(store, created.jobId, ['aborted'], 1000)
+        expect(calls[1].init?.signal?.aborted).toBe(true)
+        expect(count(`${BATCH_URL}/batch_pending/cancel`)).toBe(1)
     })
 
     it('sleeps on an unref\'d timer and close() wakes it without touching the closed DB', async () => {
@@ -325,6 +339,26 @@ describe('model-jobs batch runner paths', () => {
         await sleep(20)
         expect(count(`${BATCH_URL}/batch_close`)).toBe(1)
         expect(logger.error).not.toHaveBeenCalled()
+    })
+
+    it('aborts a stalled Vertex OAuth body on close and keeps the row resumable', async () => {
+        const saveDir = tempDir('close-oauth')
+        seedBatchRow(saveDir, {
+            id: 'resume-oauth', provider: 'vertex-gemini', meta: vertexMeta(),
+            credential: JSON.stringify({ serviceAccountJson: SERVICE_ACCOUNT_JSON }),
+        })
+        const oauthResponse = json({})
+        oauthResponse.text = vi.fn(() => new Promise<string>(() => {}))
+        const { fetchImpl, calls } = fakeFetch([[is(TOKEN_URL), () => oauthResponse]])
+        const logger = { error: vi.fn() }
+        const store = makeStore(saveDir, fetchImpl, { logger })
+        await waitUntil(() => vi.mocked(oauthResponse.text).mock.calls.length > 0, 'stalled OAuth body')
+        store.close()
+        expect(calls[0].init?.signal?.aborted).toBe(true)
+        await sleep(20)
+        expect(readRow(saveDir, 'resume-oauth')?.status).toBe('running')
+        expect(logger.error).not.toHaveBeenCalled()
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL])
     })
 
     it('does not leak a failed attempt\'s result log into the fallback finalization', async () => {
@@ -460,7 +494,7 @@ describe('model-jobs batch runner paths', () => {
         let releaseSubmit!: () => void
         const submitGate = new Promise<void>((resolve) => { releaseSubmit = resolve })
         let cancelled = false
-        const { fetchImpl, count } = fakeFetch([
+        const { fetchImpl, calls, count } = fakeFetch([
             [is(BATCH_URL), async () => {
                 await submitGate
                 return json({ id: 'batch_inflight' })
@@ -477,6 +511,7 @@ describe('model-jobs batch runner paths', () => {
         await waitUntil(() => count(BATCH_URL) === 1, 'submit in flight')
         const [row] = store.listJobs('active')
         expect(store.cancelBatchJob(row.id)).toMatchObject({ cancelling: true })
+        expect(calls[0].init?.signal?.aborted).toBe(false)
 
         releaseSubmit()
         const created = await pending
@@ -489,6 +524,27 @@ describe('model-jobs batch runner paths', () => {
         expect(count(`${BATCH_URL}/batch_inflight/results`)).toBe(0)
         expect(job.batchCancelRequested).toBe(true)
         expect(readRow(saveDir, row.id)!.batch_credential).toBeNull()
+    })
+
+    it('times out a stalled Vertex create body without resubmitting or holding the chat guard', async () => {
+        const saveDir = tempDir('create-timeout')
+        const stalled = json({})
+        stalled.text = () => new Promise<string>(() => {})
+        const { fetchImpl, calls, count } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok' })],
+            [(url) => url.startsWith(GCS_UPLOAD), () => json({ name: 'input' })],
+            [is(JOBS_URL), () => stalled],
+        ])
+        const store = makeStore(saveDir, fetchImpl, { batchStepTimeoutMs: 50 })
+        const args = vertexArgs('chat-create-timeout')
+        store.registerPendingSend({ chatId: args.chatId, generationId: args.generationId })
+        const result = await store.createBatchJob(args)
+        expect(result).toMatchObject({ httpStatus: 502, error: 'Batch provider request timed out' })
+        expect(calls.at(-1)?.init?.signal?.aborted).toBe(true)
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, expect.stringContaining(GCS_UPLOAD), JOBS_URL])
+        expect(count(JOBS_URL)).toBe(1)
+        expect(store.hasPendingChatWork(args.chatId)).toBe(false)
+        expect(readRow(saveDir, result.jobId)!.batch_credential).toBeNull()
     })
 
     // --- b: Vertex OAuth token handling ------------------------------------
@@ -575,27 +631,20 @@ describe('model-jobs batch runner paths', () => {
 
     // --- c: restart recovery ----------------------------------------------
 
-    it('resumes a Vertex batch after a restart', async () => {
+    it.each([false, true])('resumes a Vertex batch after a restart (custom gateway: %s)', async (customGateway) => {
         const saveDir = tempDir('resume-vertex')
+        const apiRoot = customGateway ? new URL('http://vertex-gateway.example:8443/proxy/地域/v1beta1').href : API_ROOT
+        const meta = vertexMeta(apiRoot)
         seedBatchRow(saveDir, {
             id: 'resume-vertex',
             provider: 'vertex-gemini',
-            meta: {
-                provider: 'vertex-gemini',
-                customId: 'cid',
-                timeoutMs: 60 * 60_000,
-                apiRoot: API_ROOT,
-                jobsUrl: JOBS_URL,
-                modelPath: 'publishers/google/models/gemini-test',
-                output: { bucket: 'test-bucket', prefix: 'prefix' },
-                ref: { jobName: JOB_NAME },
-                log: {},
-            },
+            meta,
+            targetOrigin: customGateway ? meta.jobsUrl : undefined,
             credential: JSON.stringify({ serviceAccountJson: SERVICE_ACCOUNT_JSON }),
         })
         const { fetchImpl, count } = fakeFetch([
             [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
-            [is(`${API_ROOT}/${JOB_NAME}`), () => json({ state: 'JOB_STATE_SUCCEEDED' })],
+            [is(`${apiRoot}/${JOB_NAME}`), () => json({ state: 'JOB_STATE_SUCCEEDED' })],
             ...gcsRoutes(
                 { '': { items: [{ name: `${OUTPUT_DIR}/predictions.jsonl` }] } },
                 { [`${OUTPUT_DIR}/predictions.jsonl`]: `${JSON.stringify({ response: GEMINI_RESPONSE })}\n` },
@@ -604,8 +653,42 @@ describe('model-jobs batch runner paths', () => {
         const store = makeStore(saveDir, fetchImpl)
         await waitFor(store, 'resume-vertex', ['done'])
         expect(JSON.parse(fs.readFileSync(store.journalPath('resume-vertex'), 'utf-8'))).toEqual(GEMINI_RESPONSE)
-        expect(count(JOBS_URL)).toBe(0)
+        expect(count(meta.jobsUrl)).toBe(0)
         expect(readRow(saveDir, 'resume-vertex')!.batch_credential).toBeNull()
+    })
+
+    it('rejects corrupted Vertex endpoint, output and reference metadata before OAuth on restart', () => {
+        const saveDir = tempDir('resume-invalid-vertex')
+        const invalid = [
+            [{ apiRoot: 'https://other.test/v1' }, 'must share an origin'],
+            [{ apiRoot: 'https://vertex.example/v1/../v1' }, 'must not contain dot segments'],
+            [{ apiRoot: 'https://vertex.example/v1/%2e%2e/v1' }, 'must not contain dot segments'],
+            [{ jobsUrl: `${JOBS_URL}?` }, 'must not contain a query string or fragment'],
+            [{ ...vertexMeta('https://other.test/v1') }, 'does not match the stored target'],
+            [{ modelPath: 'models/gemini-test' }, 'model path is invalid'],
+            [{ output: { bucket: 'test-bucket', prefix: 'prefix/../x' } }, 'output prefix is invalid'],
+            [{ output: { bucket: '../other', prefix: '' } }, 'output bucket is invalid'],
+            [{ customId: '../bad' }, 'Invalid batch custom id'],
+            [{ ref: { jobName: JOB_NAME.replace('/123', '/../') } }, 'Invalid stored Vertex batch job name'],
+            [{ ref: { jobName: JOB_NAME.replace('/123', '/..') } }, 'Invalid stored Vertex batch job name'],
+        ] as const
+        invalid.forEach(([overrides], index) => seedBatchRow(saveDir, {
+            id: `invalid-vertex-${index}`,
+            provider: 'vertex-gemini',
+            meta: { ...vertexMeta(), ...overrides },
+            targetOrigin: JOBS_URL,
+            credential: JSON.stringify({ serviceAccountJson: SERVICE_ACCOUNT_JSON }),
+            cancelRequestedAt: Date.now(),
+        }))
+        const { fetchImpl, calls } = fakeFetch([])
+        const store = makeStore(saveDir, fetchImpl)
+        invalid.forEach(([, error], index) => {
+            const id = `invalid-vertex-${index}`
+            expect(store.getJob(id)).toMatchObject({ status: 'failed', claimed: false })
+            expect(store.getJob(id).error).toContain(error)
+            expect(readRow(saveDir, id)!.batch_credential).toBeNull()
+        })
+        expect(calls).toEqual([])
     })
 
     it('fails rows that cannot be resumed as unclaimed and clears their credential', async () => {
@@ -687,6 +770,37 @@ describe('model-jobs batch runner paths', () => {
         expect(count(`${BATCH_URL}/batch_late/cancel`)).toBe(1)
         expect(job.batchResult).toMatchObject({ url: `${BATCH_URL}/batch_late`, status: 200 })
         expect(readRow(saveDir, created.jobId)!.batch_credential).toBeNull()
+    })
+
+    it('aborts a stalled poll at the job deadline and bounds the best-effort remote cancel', async () => {
+        const saveDir = tempDir('deadline-stall')
+        const batchId = 'batch_deadline_stall'
+        const pollUrl = `${BATCH_URL}/${batchId}`
+        const { fetchImpl, calls } = fakeFetch([
+            [is(pollUrl), () => new Promise<Response>(() => {})],
+            [is(`${pollUrl}/cancel`), () => new Promise<Response>(() => {})],
+        ])
+        vi.useFakeTimers()
+        try {
+            // Both calls use the same step cap; the poll must instead abort at
+            // the nearer provider deadline despite a one-minute poll interval.
+            seedBatchRow(saveDir, {
+                id: batchId, provider: 'anthropic', credential: JSON.stringify({ headers: { 'x-api-key': 'key' } }),
+                createdAt: Date.now() - 59_800, meta: { ...anthropicMeta(batchId), timeoutMs: 60_000 },
+            })
+            const store = makeStore(saveDir, fetchImpl, { batchPollMs: 60_000, batchStepTimeoutMs: 500 })
+            await vi.advanceTimersByTimeAsync(199)
+            expect(calls.map(({ url }) => url)).toEqual([pollUrl])
+            await vi.advanceTimersByTimeAsync(1)
+            expect(calls.map(({ url }) => url)).toEqual([pollUrl, `${pollUrl}/cancel`])
+            expect(calls[0].init?.signal?.aborted).toBe(true)
+            await vi.advanceTimersByTimeAsync(500)
+            expect(store.getJob(batchId)).toMatchObject({ status: 'failed', error: 'Anthropic batch request timed out' })
+            expect(calls[1].init?.signal?.aborted).toBe(true)
+            expect(readRow(saveDir, batchId)!.batch_credential).toBeNull()
+        } finally {
+            vi.useRealTimers()
+        }
     })
 
     it('finalizes a timed-out batch as aborted when Stop was requested', async () => {
@@ -792,6 +906,38 @@ describe('model-jobs batch runner paths', () => {
         const created = await store.createBatchJob(vertexArgs('chat-vertex-row'))
         const job = await waitFor(store, created.jobId, ['failed'])
         expect(job.error).toBe('Vertex batch request failed: Request contains an invalid argument. (code 3)')
+        expect(fs.statSync(store.journalPath(created.jobId)).size).toBe(0)
+    })
+
+    it.each(['row error', 'successful row', 'GCS failure', 'stalled probe'])('diagnoses JOB_STATE_FAILED with %s', async (probe) => {
+        const saveDir = tempDir('vertex-failed')
+        const pollUrl = `${API_ROOT}/${JOB_NAME}`
+        const payload = { state: 'JOB_STATE_FAILED', error: { message: 'Whole job failed' } }
+        const file = `${OUTPUT_DIR}/predictions.jsonl`
+        const gcs: [((url: string) => boolean), Handler][] = probe === 'GCS failure' || probe === 'stalled probe'
+            ? [[(url) => url.startsWith(GCS_LIST), () => probe === 'GCS failure'
+                ? text('GCS unavailable', 503) : new Promise<Response>(() => {})]]
+            : gcsRoutes({ '': { items: [{ name: file }] } }, {
+                [file]: JSON.stringify(probe === 'row error' ? { error: 'Invalid request row' } : { response: GEMINI_RESPONSE }),
+            })
+        const { fetchImpl, calls, count } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok' })],
+            ...vertexSubmitRoutes(),
+            [is(pollUrl), () => json(payload)],
+            ...gcs,
+        ])
+        const store = makeStore(saveDir, fetchImpl, { batchStepTimeoutMs: 75 })
+        const created = await store.createBatchJob(vertexArgs('chat-vertex-failed'))
+        const job = await waitFor(store, created.jobId, ['failed'])
+        if (probe === 'row error') {
+            expect(job.error).toBe('Invalid request row')
+            expect(job.batchResult.url).toContain(encodeURIComponent(file))
+        } else {
+            expect(job.error).toBe('Whole job failed')
+            expect(job.batchResult).toMatchObject({ url: pollUrl, responseBody: JSON.stringify(payload) })
+        }
+        expect(count(pollUrl)).toBe(1)
+        expect(calls.filter(({ url }) => url.startsWith(GCS_LIST))).toHaveLength(1)
         expect(fs.statSync(store.journalPath(created.jobId)).size).toBe(0)
     })
 
@@ -913,6 +1059,11 @@ describe('batch adapters', () => {
             `gs://other-bucket/${OUTPUT_DIR}/prediction-model-1`,
             'gs://test-bucket/somewhere/else',
             'gs://test-bucket/prefix/cid/output-sibling',
+            `gs://test-bucket/${OUTPUT_DIR}/./nested`,
+            `gs://test-bucket/${OUTPUT_DIR}/nested/../`,
+            `gs://test-bucket/${OUTPUT_DIR}/nested?key`,
+            `gs://test-bucket/${OUTPUT_DIR}/nested#key`,
+            `gs://test-bucket/${OUTPUT_DIR}/nested\u007f`,
         ]) {
             const { fetchImpl, calls } = fakeFetch(gcsRoutes(
                 { '': { items: [{ name: `${OUTPUT_DIR}/predictions.jsonl` }] } },
@@ -922,7 +1073,7 @@ describe('batch adapters', () => {
             expect(result.kind).toBe('success')
             expect(listPrefixes(calls)).toEqual([`${OUTPUT_DIR}/`])
         }
-        const nested = `${OUTPUT_DIR}/prediction-model-1`
+        const nested = `${OUTPUT_DIR}/prediction-model-1//run`
         const { fetchImpl, calls } = fakeFetch(gcsRoutes(
             { '': { items: [{ name: `${nested}/predictions.jsonl` }] } },
             { [`${nested}/predictions.jsonl`]: responseLine() },

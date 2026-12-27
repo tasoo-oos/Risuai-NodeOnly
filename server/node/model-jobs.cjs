@@ -27,6 +27,8 @@ const {
     createAnthropicBatchAdapter,
     createVertexBatchAdapter,
     createGoogleTokenProvider,
+    hasRejectedGcsPrefix,
+    isValidVertexJobName,
     parseServiceAccountJson,
 } = require('./batch-jobs.cjs');
 
@@ -38,6 +40,11 @@ const MODEL_BATCH_MAX_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 // Retry window for transient provider/GCS failures while polling or reading
 // the result. Mirrors the browser batch path.
 const MODEL_BATCH_TRANSIENT_WINDOW_MS = 10 * 60 * 1000;
+const MODEL_BATCH_STEP_TIMEOUT_MS = 60_000;
+// Submit can include a JSONL upload, an OAuth exchange and a create POST.
+const MODEL_BATCH_SUBMIT_TIMEOUT_MS = 120_000;
+const BATCH_STEP_WAKE = Symbol('batch step interrupted for Stop');
+const BATCH_STEP_DEADLINE = Symbol('batch deadline reached');
 // Fallback wake-up for tail readers; normally the per-job notify list wakes
 // them immediately after each journal write, so this only guards edge races.
 const MODEL_JOB_TAIL_FALLBACK_MS = 1000;
@@ -91,11 +98,17 @@ function hasDotSegment(raw) {
 // Same-origin, no credentials in the URL, no query/fragment (query strings are
 // where several providers carry API keys). An http URL is accepted so a local
 // gateway/test double works; the two fixed Google roots stay https.
-function parseSafeHttpUrl(value, label) {
+function parseSafeHttpUrl(value, label, stored = false) {
     if (typeof value !== 'string' || value.trim().length === 0) {
         throw new Error(`${label} is required`);
     }
-    const trimmed = value.trim();
+    const input = value.trim();
+    let trimmed = input;
+    if (stored && input.includes('%')) {
+        // Create stores URL.toString(). Legitimate gateway path text (e.g.
+        // Unicode) can be encoded by that serialization, unlike raw input.
+        try { trimmed = decodeURI(input); } catch { throw new Error(`${label} contains invalid characters`); }
+    }
     if (hasUnsafeUrlChars(trimmed)) {
         throw new Error(`${label} contains invalid characters`);
     }
@@ -114,8 +127,11 @@ function parseSafeHttpUrl(value, label) {
     if (parsed.username || parsed.password) {
         throw new Error(`${label} must not contain credentials`);
     }
-    if (parsed.search || parsed.hash) {
+    if (/[?#]/.test(trimmed)) {
         throw new Error(`${label} must not contain a query string or fragment`);
+    }
+    if (trimmed !== input && parsed.toString() !== input) {
+        throw new Error(`${label} contains invalid characters`);
     }
     return parsed;
 }
@@ -162,12 +178,15 @@ function validateAnthropicBatchPayload(arg, customId) {
     };
 }
 
-function validateVertexBatchPayload(arg, customId) {
-    if (arg.adapterKind !== 'google-gemini') {
+function validateVertexBatchMetadata(arg, adapterKind, customId, stored = false) {
+    if (adapterKind !== 'google-gemini') {
         throw new Error('Vertex batch jobs need the google-gemini adapter');
     }
-    const apiRoot = parseSafeHttpUrl(arg.apiRoot, 'Vertex batch API root');
-    const jobsUrl = parseSafeHttpUrl(arg.jobsUrl, 'Vertex batch jobs URL');
+    if (typeof customId !== 'string' || !CUSTOM_ID_RE.test(customId)) {
+        throw new Error('Invalid batch custom id');
+    }
+    const apiRoot = parseSafeHttpUrl(arg.apiRoot, 'Vertex batch API root', stored);
+    const jobsUrl = parseSafeHttpUrl(arg.jobsUrl, 'Vertex batch jobs URL', stored);
     if (apiRoot.origin !== jobsUrl.origin) {
         throw new Error('Vertex batch URL and API root must share an origin');
     }
@@ -195,10 +214,22 @@ function validateVertexBatchPayload(arg, customId) {
     if (typeof bucket !== 'string' || !GCS_BUCKET_RE.test(bucket)) {
         throw new Error('Vertex batch output bucket is invalid');
     }
-    if (/[?#[\]*\x00-\x1f\x7f]/.test(prefix)
-        || prefix.split('/').some((segment) => segment === '.' || segment === '..')) {
+    if (hasRejectedGcsPrefix(prefix)) {
         throw new Error('Vertex batch output prefix is invalid');
     }
+    return {
+        targetOrigin: jobsUrl.origin + jobsUrl.pathname,
+        meta: {
+            apiRoot: apiRoot.toString().replace(/\/+$/, ''),
+            jobsUrl: jobsUrl.toString(),
+            modelPath: arg.modelPath,
+            output: { bucket, prefix },
+        },
+    };
+}
+
+function validateVertexBatchPayload(arg, customId) {
+    const validated = validateVertexBatchMetadata(arg, arg.adapterKind, customId);
     if (!isRecord(arg.body)) throw new Error('Vertex batch request body is required');
     if (typeof arg.serviceAccountJson !== 'string' || arg.serviceAccountJson.length === 0) {
         throw new Error('Vertex batch needs a service account credential');
@@ -208,14 +239,8 @@ function validateVertexBatchPayload(arg, customId) {
     // The error messages never echo key material.
     parseServiceAccountJson(arg.serviceAccountJson);
     return {
+        ...validated,
         adapterKind: 'google-gemini',
-        targetOrigin: jobsUrl.origin + jobsUrl.pathname,
-        meta: {
-            apiRoot: apiRoot.toString().replace(/\/+$/, ''),
-            jobsUrl: jobsUrl.toString(),
-            modelPath: arg.modelPath,
-            output: { bucket, prefix },
-        },
         credential: { serviceAccountJson: arg.serviceAccountJson },
         submitPayload: { body: arg.body },
     };
@@ -339,6 +364,9 @@ function createModelJobs(opts = {}) {
     const batchPollMs = Number.isFinite(opts.batchPollMs) && opts.batchPollMs > 0
         ? Math.floor(opts.batchPollMs)
         : BATCH_POLL_MS;
+    const batchStepTimeoutMs = normalizeTimeoutMs(opts.batchStepTimeoutMs ?? MODEL_BATCH_STEP_TIMEOUT_MS);
+    const batchSubmitTimeoutMs = normalizeTimeoutMs(opts.batchStepTimeoutMs ?? MODEL_BATCH_SUBMIT_TIMEOUT_MS);
+    const batchClose = new AbortController();
     const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
     const logger = opts.logger;
 
@@ -918,6 +946,18 @@ function createModelJobs(opts = {}) {
                 fetchImpl,
                 now,
             });
+            if (!submitPayload) {
+                const validated = validateVertexBatchMetadata(meta, row.adapter_kind, meta.customId, true);
+                // Older rows may predate target_origin. When recorded, it
+                // must agree with the endpoint selected at submission.
+                if (row.target_origin != null && row.target_origin !== validated.targetOrigin) {
+                    throw new Error('Vertex batch jobs URL does not match the stored target');
+                }
+                if (!isValidVertexJobName(meta.ref?.jobName)) {
+                    throw new Error('Invalid stored Vertex batch job name');
+                }
+                meta = { ...meta, ...validated.meta };
+            }
             return createVertexBatchAdapter({
                 jobsUrl: meta.jobsUrl,
                 apiRoot: meta.apiRoot,
@@ -975,21 +1015,46 @@ function createModelJobs(opts = {}) {
         return true;
     }
 
-    // Poll-interval sleep that cancelBatchJob() and close() can cut short. A
-    // wake that lands while the loop is mid-request (no sleep to abort) is
-    // remembered in `wakePending` and skips exactly one following sleep, so a
-    // cancel is delivered on the next pass without ever busy-looping. The
-    // timer is unref'd: a pending poll must not keep the process alive.
-    async function sleepRunner(runner) {
+    // Bound a whole provider step, including any OAuth exchange and response
+    // bodies. Only poll and result reads are interruptible by Stop: aborting
+    // submit could lose the provider id needed to send the cancel.
+    async function batchStep(invoke, { runner, deadlineAt, timeoutMs = batchStepTimeoutMs } = {}) {
+        const remaining = deadlineAt == null ? Infinity : deadlineAt - now();
+        if (remaining <= 0) throw BATCH_STEP_DEADLINE;
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, batchClose.signal]);
+        if (runner) runner.wake = controller;
+        const timer = setTimeout(() => {
+            controller.abort(remaining <= timeoutMs
+                ? BATCH_STEP_DEADLINE
+                : new BatchRequestError('Batch provider request timed out', { transient: true }));
+        }, Math.min(remaining, timeoutMs));
+        timer.unref();
+        try {
+            return await invoke(signal);
+        } catch (error) {
+            if (signal.aborted) throw signal.reason;
+            throw error;
+        } finally {
+            clearTimeout(timer);
+            if (runner?.wake === controller) runner.wake = undefined;
+        }
+    }
+
+    // The next poll delay can be cut short by Stop, close, or the deadline.
+    // A wake between steps skips exactly one sleep rather than being lost.
+    async function sleepRunner(runner, deadlineAt) {
         if (closed) return;
         if (runner.wakePending) {
             runner.wakePending = false;
             return;
         }
+        const delay = Math.min(batchPollMs, deadlineAt - now());
+        if (delay <= 0) return;
         const controller = new AbortController();
         runner.wake = controller;
         try {
-            await sleep(batchPollMs, undefined, { signal: controller.signal, ref: false });
+            await sleep(delay, undefined, { signal: controller.signal, ref: false });
         } catch (error) {
             if (error?.name !== 'AbortError') throw error;
         } finally {
@@ -998,7 +1063,7 @@ function createModelJobs(opts = {}) {
     }
 
     function wakeRunner(runner) {
-        if (runner.wake) runner.wake.abort();
+        if (runner.wake) runner.wake.abort(BATCH_STEP_WAKE);
         else runner.wakePending = true;
     }
 
@@ -1034,17 +1099,32 @@ function createModelJobs(opts = {}) {
                 if (closed) return;
                 const row = stmtGet.get(jobId);
                 if (!row || row.status !== 'running') return;
+                const deadlineAt = row.created_at + normalizeBatchTimeoutMs(row.batch_provider, meta.timeoutMs);
                 if (row.batch_cancel_requested_at != null) {
                     runner.cancelRequested = true;
                     if (runner.cancelRequestedAt == null) {
                         runner.cancelRequestedAt = row.batch_cancel_requested_at;
                     }
                 }
+                const cancel = (signal) => adapter.cancel(meta.ref, signal);
+                if (now() >= deadlineAt) {
+                    if (!runner.cancelDelivered) {
+                        try { await batchStep(cancel); } catch { /* best effort */ }
+                    }
+                    finalizeBatch(
+                        jobId,
+                        runner.cancelRequested ? 'aborted' : 'failed',
+                        runner.cancelRequested ? 'Batch canceled' : adapter.timeoutMessage,
+                        { meta, resultLog: meta.log?.last },
+                    );
+                    return;
+                }
                 if (runner.cancelRequested && !runner.cancelDelivered) {
                     try {
-                        await adapter.cancel(meta.ref);
+                        await batchStep(cancel, { deadlineAt });
                         runner.cancelDelivered = true;
                     } catch (error) {
+                        if (error === BATCH_STEP_DEADLINE) continue;
                         // A transient failure is retried on the next tick; a
                         // definitive one (403, gone) will never succeed, so stop
                         // retrying it — the loop still waits for the provider's
@@ -1055,27 +1135,15 @@ function createModelJobs(opts = {}) {
                     setBatchState(jobId, 'cancel-requested', 'Cancel requested; waiting for the provider');
                 }
 
-                if (now() - row.created_at > meta.timeoutMs) {
-                    if (!runner.cancelDelivered) {
-                        try { await adapter.cancel(meta.ref); } catch { /* best effort */ }
-                    }
-                    finalizeBatch(
-                        jobId,
-                        runner.cancelRequested ? 'aborted' : 'failed',
-                        runner.cancelRequested ? 'Batch canceled' : adapter.timeoutMessage,
-                        { meta, resultLog: meta.log?.last },
-                    );
-                    return;
-                }
-
                 let poll;
                 try {
-                    poll = await adapter.poll(meta.ref);
+                    poll = await batchStep((signal) => adapter.poll(meta.ref, signal), { runner, deadlineAt });
                 } catch (error) {
                     if (closed) return;
+                    if (error === BATCH_STEP_WAKE || error === BATCH_STEP_DEADLINE) continue;
                     const message = error instanceof Error ? error.message : String(error);
                     if (error?.transient && failAfterPollTransient(jobId, message, error?.log)) {
-                        await sleepRunner(runner);
+                        await sleepRunner(runner, deadlineAt);
                         continue;
                     }
                     if (error?.transient) return;
@@ -1103,7 +1171,7 @@ function createModelJobs(opts = {}) {
                             ? 'Cancel requested; waiting for the provider'
                             : (poll.message ?? 'Batch running'),
                     );
-                    await sleepRunner(runner);
+                    await sleepRunner(runner, deadlineAt);
                     continue;
                 }
 
@@ -1121,7 +1189,7 @@ function createModelJobs(opts = {}) {
                     return;
                 }
                 if (poll.kind !== 'succeeded') {
-                    await sleepRunner(runner);
+                    await sleepRunner(runner, deadlineAt);
                     continue;
                 }
 
@@ -1134,11 +1202,19 @@ function createModelJobs(opts = {}) {
 
                 let result;
                 try {
-                    result = await adapter.readResult(meta.ref, poll.payload);
+                    result = await batchStep((signal) => adapter.readResult(meta.ref, poll.payload, signal), { runner, deadlineAt });
                 } catch (error) {
+                    if (closed) return;
+                    if (runner.cancelRequested) {
+                        // The poll already confirmed that the provider job is
+                        // terminal; there is no remote work left to cancel.
+                        finalizeBatch(jobId, 'aborted', 'Batch canceled', { meta, resultLog: poll.log });
+                        return;
+                    }
+                    if (error === BATCH_STEP_DEADLINE) continue;
                     const message = error instanceof Error ? error.message : String(error);
                     if (error?.transient && recordReadTransient()) {
-                        await sleepRunner(runner);
+                        await sleepRunner(runner, deadlineAt);
                         continue;
                     }
                     finalizeBatch(
@@ -1329,7 +1405,7 @@ function createModelJobs(opts = {}) {
 
         let submitted;
         try {
-            submitted = await adapter.submit();
+            submitted = await batchStep((signal) => adapter.submit(signal), { timeoutMs: batchSubmitTimeoutMs });
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             const log = error?.log ? { ...error.log, success: false, error: message } : undefined;
@@ -1786,6 +1862,7 @@ function createModelJobs(opts = {}) {
         journalPath,
         close: () => {
             closed = true;
+            batchClose.abort();
             for (const runner of activeBatchRunners.values()) wakeRunner(runner);
             activeBatchRunners.clear();
             clearInterval(cleanupTimer);
