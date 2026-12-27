@@ -10,6 +10,7 @@ import {
     isVertexGeminiBatchProvider,
     presetMaySelectVertexBatch,
     readVertexBatchOutputUri,
+    vertexDeferredEditorSchema,
     withVertexBatchSchema,
     withVertexBatchUiSchema,
     withoutVertexBatchSchema,
@@ -325,6 +326,37 @@ describe('bundled registry snapshot injection', () => {
         const snapshot = resolveSnapshot(registry, 'anthropic:sonnet-46')
         expect(snapshot.schema.some((f) => f.key === VERTEX_BATCH_OUTPUT_URI_KEY)).toBe(false)
         expect(snapshot.uiSchema.fields.some((f) => f.key === VERTEX_BATCH_OUTPUT_URI_KEY)).toBe(false)
+    })
+})
+
+describe('Vertex Deferred editor schema', () => {
+    const registry = loadBundledRegistry()
+    const presetFor = (id: string, userValues: ModelPreset['userValues'] = {}) => ({
+        profileSnapshot: resolveSnapshot(registry, `vertex-gemini-native:${id}`), userValues,
+    }) as ModelPreset
+
+    test('only displays Deferred when the effective model supports it, including both override directions', () => {
+        const older = presetFor('gemini-25-flash')
+        const newer = presetFor('gemini-4-argon')
+        for (const preset of [older, { ...newer, userValues: { modelId: 'gemini-2.5-flash' } }]) {
+            expect(batchValues(vertexDeferredEditorSchema(preset))).toEqual(['', 'flex', 'priority', 'batch'])
+            expect(batchValues(preset.profileSnapshot.schema)).toContain('deferred')
+        }
+        for (const preset of [newer, { ...older, userValues: { modelId: 'gemini-4-argon' } }]) {
+            expect(vertexDeferredEditorSchema(preset)).toBe(preset.profileSnapshot.schema)
+            expect(batchValues(vertexDeferredEditorSchema(preset))).toContain('deferred')
+        }
+    })
+
+    test.each(['gemini-2.5-flash', ''])('keeps selected Deferred visible with localized guidance for invalid override %j', (modelId) => {
+        const preset = presetFor('gemini-4-argon', { modelId, sharedRequestType: 'deferred' })
+        const schema = vertexDeferredEditorSchema(preset)
+        expect(batchValues(schema)).toContain('deferred')
+        const field = schema.find((f) => f.key === 'sharedRequestType')
+        expect(field?.description).toContain('does not support Deferred')
+        expect(field?.descriptionI18n?.ko).toContain('Deferred를 지원하지')
+        expect(preset.profileSnapshot.schema.find((f) => f.key === 'sharedRequestType')?.description).not.toContain('does not support Deferred')
+        expect(preset.userValues).toEqual({ modelId, sharedRequestType: 'deferred' })
     })
 })
 

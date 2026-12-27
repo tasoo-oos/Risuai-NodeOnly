@@ -14,6 +14,7 @@ import type {
     ResolvedModelProfileSnapshot,
 } from '../types'
 import { buildPresetHeaders } from '../adapter/buildRequest'
+import { resolveWireModelId } from '../adapter/wireInvariants'
 
 export const VERTEX_BATCH_SHARED_REQUEST_TYPE = 'batch'
 export const VERTEX_DEFERRED_SHARED_REQUEST_TYPE = 'deferred'
@@ -25,6 +26,18 @@ const BATCH_OPTION = { value: VERTEX_BATCH_SHARED_REQUEST_TYPE, label: 'Batch' }
 const DEFERRED_OPTION = { value: VERTEX_DEFERRED_SHARED_REQUEST_TYPE, label: 'Deferred' } as const
 const DEFERRED_WARNING = 'Deferred requires the global endpoint and Server-Side Requests for main text chat. Google stores the full request and response for 7 days. Google targets 95% of turns within 24 hours (not guaranteed).'
 const DEFERRED_WARNING_KO = 'Deferred는 글로벌 엔드포인트와 메인 텍스트 채팅의 서버 사이드 요청이 필요해요. Google은 전체 요청 및 응답을 7일 동안 보관하고, 요청의 95%를 24시간 안에 처리하는 것을 목표로 해요(보장되지 않아요).'
+const DEFERRED_UNSUPPORTED = 'The selected model does not support Deferred. Choose a supported model or a different Shared Request Type.'
+const DEFERRED_UNSUPPORTED_KO = '선택한 모델은 Deferred를 지원하지 않아요. 지원되는 모델이나 다른 Shared Request Type을 선택하세요.'
+
+const DEFERRED_MODELS = new Set([
+    'gemini-helium', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon',
+    'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite',
+    'gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview',
+])
+
+export function supportsVertexDeferredModel(modelId: string): boolean {
+    return DEFERRED_MODELS.has(modelId)
+}
 
 const BATCH_OUTPUT_URI_FIELD: RegistryFieldSchema = {
     key: VERTEX_BATCH_OUTPUT_URI_KEY,
@@ -194,6 +207,31 @@ export function presetSelectsVertexDeferred(preset: ModelPreset): boolean {
 
 export function isVertexDeferredHeaderValue(headers: Record<string, string>): boolean {
     return sharedRequestTypeHeaderValues(headers).join(', ') === VERTEX_DEFERRED_SHARED_REQUEST_TYPE
+}
+
+/** Presentation only: keep the saved option and value intact when the model changes. */
+export function vertexDeferredEditorSchema(preset: ModelPreset): RegistryFieldSchema[] {
+    const { adapterKind, providerBaseId, schema } = preset.profileSnapshot
+    if (!isVertexGeminiBatchProvider(adapterKind, providerBaseId)) return schema
+    try {
+        if (supportsVertexDeferredModel(resolveWireModelId(preset))) return schema
+    } catch { /* An invalid override is not a supported model. */ }
+
+    const selected = presetSelectsVertexDeferred(preset)
+    return schema.map((field) => {
+        if (!mapsToSharedRequestType(field) || !field.enum?.some((entry) => entry?.value === VERTEX_DEFERRED_SHARED_REQUEST_TYPE)) return field
+        const description = field.description?.replace(DEFERRED_WARNING, '').trim()
+        const ko = field.descriptionI18n?.ko?.replace(DEFERRED_WARNING_KO, '').trim()
+        return {
+            ...field,
+            enum: selected ? field.enum : field.enum.filter((entry) => entry?.value !== VERTEX_DEFERRED_SHARED_REQUEST_TYPE),
+            description: selected ? [DEFERRED_UNSUPPORTED, description].filter(Boolean).join(' ') : description,
+            descriptionI18n: {
+                ...field.descriptionI18n,
+                ko: selected ? [DEFERRED_UNSUPPORTED_KO, ko].filter(Boolean).join(' ') : ko,
+            },
+        }
+    })
 }
 
 /**

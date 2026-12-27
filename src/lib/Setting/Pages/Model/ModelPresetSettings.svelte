@@ -27,6 +27,7 @@
     import { presetAnthropicCacheTtl } from "src/ts/process/request/modelPresetBinding";
     import { getOfficialRegistry, getPresetUpdateStatus, syncRemoteRegistry } from "src/ts/preset/registry";
     import { buildSeenMap, computeRegistryNotice, noticeCount } from "src/ts/preset/registry/notice";
+    import { vertexDeferredEditorSchema } from "src/ts/preset/registry/vertexBatchTier";
     import { TOOL_CAPABLE_ADAPTER_KINDS, VISION_CAPABLE_ADAPTER_KINDS, type AnthropicCacheTtl } from "src/ts/preset/types";
     import { onMount } from "svelte";
     import { v4 as uuidv4 } from "uuid";
@@ -69,6 +70,7 @@
             ? DBState.db.modelPresets.find(p => p.id === editingId) ?? null
             : null
     );
+    const displaySchema = $derived(editingPreset ? vertexDeferredEditorSchema(editingPreset) : []);
 
     // If the preset being edited disappears (deleted elsewhere), fall back to list.
     $effect(() => {
@@ -259,7 +261,7 @@
                     {/if}
                 </div>
                 <SchemaFormRenderer
-                    schema={editingPreset.profileSnapshot.schema}
+                    schema={displaySchema}
                     uiSchema={editingPreset.profileSnapshot.uiSchema}
                     userValues={editingPreset.userValues}
                     visibility="basic"
@@ -407,7 +409,7 @@
                     </div>
                 {/if}
                 <SchemaFormRenderer
-                    schema={editingPreset.profileSnapshot.schema}
+                    schema={displaySchema}
                     uiSchema={editingPreset.profileSnapshot.uiSchema}
                     userValues={editingPreset.userValues}
                     visibility="advanced"

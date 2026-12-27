@@ -1,16 +1,10 @@
 import type { AdapterChatResponse, AdapterUsage } from 'src/ts/preset/adapter/types'
 import type { GeminiPreparedRequest } from 'src/ts/preset/adapter/googleGemini'
-import { isVertexDeferredHeaderValue, VERTEX_SHARED_REQUEST_TYPE_HEADER } from 'src/ts/preset/registry/vertexBatchTier'
+import { isVertexDeferredHeaderValue, supportsVertexDeferredModel, VERTEX_SHARED_REQUEST_TYPE_HEADER } from 'src/ts/preset/registry/vertexBatchTier'
 
 export const VERTEX_GEMINI_DEFERRED = 'vertex-gemini-deferred'
 export const VERTEX_DEFERRED_TIMEOUT_MS = (24 * 60 + 10) * 60_000
 const MAX_BODY_BYTES = 9.75 * 1024 * 1024
-
-const MODELS = new Set([
-    'gemini-helium', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon',
-    'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite',
-    'gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview',
-])
 
 const ROOT = 'https://aiplatform.googleapis.com/v1'
 const CHAT_PATH = /^https:\/\/aiplatform\.googleapis\.com\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9.:-]*)\/locations\/global\/publishers\/google\/models\/([^/?#]+):generateContent$/
@@ -89,7 +83,7 @@ function generationConfig(value: unknown, model: string): Record<string, unknown
 /** Safe preview and submission shape: provider headers are constructed by the server. */
 export function toVertexDeferredRequest(prepared: GeminiPreparedRequest) {
     const { modelId, headers, body } = prepared
-    check(MODELS.has(modelId), 'the selected model does not support Deferred')
+    check(supportsVertexDeferredModel(modelId), 'the selected model does not support Deferred')
     const match = CHAT_PATH.exec(prepared.url)
     check(match && !match[1].includes('..') && match[2] === modelId, 'the canonical Vertex AI global endpoint is required')
     check(isVertexDeferredHeaderValue(headers), 'conflicting Shared Request Type header')

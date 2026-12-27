@@ -656,7 +656,8 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
     }
 
     test('previews the real bundled Argon default body without auth, GCS, or client OAuth', async () => {
-        const res = await requestModelPreset(requestArg({ previewBody: true, formated: [
+        // No synthetic prompt when an app continuation already ends in a user turn.
+        const res = await requestModelPreset(requestArg({ previewBody: true, continue: true, formated: [
             { role: 'system', content: 'System' }, { role: 'user', content: 'First' },
             { role: 'assistant', content: 'Previous answer' }, { role: 'user', content: 'Next' },
         ] }), deferredPreset())
@@ -679,7 +680,27 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         expect(h.fetchNative).not.toHaveBeenCalled()
     })
 
-    test('submits one durable job with one application of the hooks; logs only safe provider details', async () => {
+    test('previews a continuation prompt only for an explicit Continue with assistant history', async () => {
+        const formated = [{ role: 'user', content: 'Write' }, { role: 'assistant', content: 'Once upon a time' }] as const
+        const args = requestArg({ previewBody: true, continue: true, formated: formated.map((m) => ({ ...m })) })
+        const preview = await requestModelPreset(args, deferredPreset())
+        expect(preview.type).toBe('success')
+        if (preview.type !== 'success') throw new Error(JSON.stringify(preview))
+        const { body } = JSON.parse(preview.result)
+        expect(body.input).toEqual([
+            { type: 'user_input', content: [{ type: 'text', text: 'Write' }] },
+            { type: 'model_output', content: [{ type: 'text', text: 'Once upon a time' }] },
+            { type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] },
+        ])
+        expect(body).not.toHaveProperty('previous_interaction_id')
+        expect(body).not.toHaveProperty('continuation_token')
+        expect(args.formated).toEqual(formated)
+        expect(await requestModelPreset({ ...args, continue: false }, deferredPreset())).toMatchObject({
+            type: 'fail', noRetry: true, result: expect.stringContaining('assistant prefills are unsupported'),
+        })
+    })
+
+    test('submits one durable Continue job with one application of the hooks; logs only safe provider details', async () => {
         h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
         const hook = vi.fn(async (body: { generationConfig: Record<string, unknown> }, _type: string) =>
             ({ ...body, generationConfig: { ...body.generationConfig, maxOutputTokens: 55 } }))
@@ -700,17 +721,24 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         const originalFetch = globalThis.fetch
         globalThis.fetch = fetchMock as typeof fetch
         try {
-            const res = await requestModelPreset(requestArg({ realChatId: 'test-chat', escape: true }), deferredPreset())
+            const res = await requestModelPreset(requestArg({ realChatId: 'test-chat', escape: true, continue: true, formated: [
+                { role: 'user', content: 'Write' }, { role: 'assistant', content: 'Once upon a time' },
+            ] }), deferredPreset())
             expect(res.type).toBe('job')
             if (res.type !== 'job') throw new Error(JSON.stringify(res))
-            expect(hook).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'preset_google-gemini')
+            expect(hook).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ contents: [
+                { role: 'user', parts: [{ text: 'Write' }] },
+                { role: 'model', parts: [{ text: 'Once upon a time' }] },
+                { role: 'user', parts: [{ text: '[Continue the last response]' }] },
+            ] }), 'preset_google-gemini')
             const payload = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
             expect(payload).toMatchObject({
                 provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', jobsUrl,
                 model: 'gemini-4-argon', serviceAccountJson: SA_JSON, customId: expect.any(String),
                 generationId: 'gen-vertex-batch', chatId: 'test-chat', timeoutMs: 87_000_000,
-                escapeOutput: true, body: { generation_config: { max_output_tokens: 55 } },
+                escapeOutput: true, isContinue: true, body: { generation_config: { max_output_tokens: 55 } },
             })
+            expect(payload.body.input.at(-1)).toEqual({ type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] })
             for (const key of ['apiRoot', 'headers', 'output', 'modelPath']) expect(payload).not.toHaveProperty(key)
             const result = await res.job.wait()
             expect(result).toEqual({ type: 'success', result: '<Thoughts>\nConsidered.\n</Thoughts>\n\nReply', finishReason: 'incomplete' })

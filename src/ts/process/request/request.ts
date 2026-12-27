@@ -1578,7 +1578,13 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             } catch {
                 return fail('Gemini Deferred requires valid Google service account JSON')
             }
-            const prepared = prepareGoogleChatRequestForDeferred(preset, arg.formated.map((m) => toAdapterMessage(m)), serviceAccountJson)
+            const messages = arg.formated.map((m) => toAdapterMessage(m))
+            // Interactions rejects assistant prefills. A Risu Continue starts a
+            // new interaction using full history and a wire-only user prompt.
+            if (arg.continue && messages.findLast((m) => m.role !== 'system')?.role === 'assistant') {
+                messages.push({ role: 'user', content: '[Continue the last response]' })
+            }
+            const prepared = prepareGoogleChatRequestForDeferred(preset, messages, serviceAccountJson)
             if (arg.previewBody) {
                 return { type: 'success', result: JSON.stringify(toVertexDeferredRequest(prepared)), model: prepared.modelId, modelLabel: preset.name }
             }
