@@ -43,6 +43,13 @@ src/ts/preset/adapter/googleGemini.test.ts
 src/ts/preset/adapter/vertexEndpoint.ts
 src/ts/preset/adapter/vertexEndpoint.test.ts
 
+# Vertex Gemini Deferred (durable global interactions)
+server/node/deferred-jobs.cjs
+server/node/model-deferred-jobs.test.ts
+src/ts/process/request/generationFinish.ts
+src/ts/process/request/vertexGeminiDeferred.test.ts
+src/ts/process/request/vertexGeminiDeferred.ts
+
 # Batch-tier preset headers (case-insensitive merge, shared Vertex pre-check)
 # and custom-profile export without the synthetic Batch option
 src/ts/preset/adapter/buildRequest.ts
