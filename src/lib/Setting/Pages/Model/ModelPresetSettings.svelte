@@ -25,9 +25,9 @@
     import { alertConfirm, notifySuccess } from "src/ts/alert";
     import { testModelPreset, type ModelPresetTestResult } from "src/ts/process/request/request";
     import { presetAnthropicCacheTtl } from "src/ts/process/request/modelPresetBinding";
+    import { vertexDeferredEditorSchema } from "src/ts/preset/registry/vertexBatchTier";
     import { getOfficialRegistry, getPresetUpdateStatus, syncRemoteRegistry } from "src/ts/preset/registry";
     import { buildSeenMap, computeRegistryNotice, noticeCount } from "src/ts/preset/registry/notice";
-    import { vertexDeferredEditorSchema } from "src/ts/preset/registry/vertexBatchTier";
     import { TOOL_CAPABLE_ADAPTER_KINDS, VISION_CAPABLE_ADAPTER_KINDS, type AnthropicCacheTtl } from "src/ts/preset/types";
     import { onMount } from "svelte";
     import { v4 as uuidv4 } from "uuid";
