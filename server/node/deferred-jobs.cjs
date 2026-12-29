@@ -1,15 +1,15 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { BatchRequestError, request, isTransientStatus, parseServiceAccountJson } = require('./batch-jobs.cjs');
+const {
+    BatchRequestError, request, isTransientStatus, parseServiceAccountJson, normalizeUserHeaders,
+} = require('./batch-jobs.cjs');
 
 const VERTEX_DEFERRED = 'vertex-gemini-deferred';
 const VERTEX_DEFERRED_TIMEOUT_MS = (24 * 60 + 10) * 60_000;
 const MAX_BODY_BYTES = 9.75 * 1024 * 1024;
-const GOOGLE_BASE = 'https://aiplatform.googleapis.com/v1';
 const JOBS_PATH_RE = /\/projects\/([A-Za-z0-9][A-Za-z0-9.:-]*)\/locations\/global\/interactions$/;
 const BASE_PATH_RE = /^\/(?:[A-Za-z0-9._~-]+\/)*v1$/;
-const QUOTA_PROJECT_RE = /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{1,20})$/;
 const INTERACTION_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
 const LOCAL_JOB_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const TOOL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
@@ -68,26 +68,13 @@ function canonicalHttpsUrl(value) {
     }
 }
 
-function isTrustedBase(base) {
-    if (base === GOOGLE_BASE) return true;
-    const allowlist = (process.env.VERTEX_DEFERRED_TRUSTED_BASES ?? '').split(',');
-    // Invalid entries never confer trust; canonical Google is always available.
-    const url = canonicalHttpsUrl(base);
-    return url !== null && BASE_PATH_RE.test(url.pathname) && allowlist.some((entry) => entry.trim() === base);
-}
-
 function validateDeferredTarget(adapterKind, jobsUrl, model) {
     check(adapterKind === VERTEX_DEFERRED, 'invalid adapter');
     const url = canonicalHttpsUrl(jobsUrl);
     const match = url && JOBS_PATH_RE.exec(url.pathname);
-    check(match && !match[1].includes('..') && isTrustedBase(url.origin + url.pathname.slice(0, match.index)),
-        'jobsUrl must use the canonical Vertex AI global endpoint or an admin-trusted HTTPS base');
+    check(match && !match[1].includes('..') && BASE_PATH_RE.test(url.pathname.slice(0, match.index)),
+        'jobsUrl must use a canonical HTTPS global Vertex AI gateway ending in /v1');
     check(MODELS.has(model), 'the selected model does not support Deferred');
-}
-
-function validateQuotaProject(value) {
-    check(value === undefined || (typeof value === 'string' && QUOTA_PROJECT_RE.test(value)),
-        'invalid headers.x-goog-user-project');
 }
 
 function validateExtractJson(value, kind) {
@@ -95,24 +82,9 @@ function validateExtractJson(value, kind) {
         && value.length <= 1024 && !/[\x00-\x1f\x7f]/.test(value)), 'invalid extractJson for a main Deferred job');
 }
 
-function validateGenerationConfig(config, model) {
+function validateGenerationConfig(config) {
     const path = 'body.generation_config';
     check(isRecord(config), `${path} must be an object`);
-    const canSample = model.startsWith('gemini-3.1-') || model === 'gemini-3.5-flash';
-    const validators = {
-        max_output_tokens: (v) => Number.isSafeInteger(v) && v > 0,
-        seed: Number.isSafeInteger,
-        temperature: (v) => canSample && Number.isFinite(v) && v >= 0 && v <= 2,
-        top_p: (v) => canSample && Number.isFinite(v) && v >= 0 && v <= 1,
-        stop_sequences: (v) => Array.isArray(v) && v.every((s) => typeof s === 'string'),
-        thinking_level: (v) => ['minimal', 'low', 'medium', 'high'].includes(v),
-        thinking_summaries: (v) => v === 'auto' || v === 'none',
-    };
-    for (const [key, value] of Object.entries(config)) {
-        const field = fieldPath(path, key);
-        check(Object.hasOwn(validators, key), `${field} is unsupported`);
-        check(validators[key](value), `invalid or unsupported ${field}`);
-    }
 }
 
 function isBase64Data(value) {
@@ -314,14 +286,27 @@ function isSchemaLiteral(value) {
 
 function validateResponseFormat(format) {
     const path = 'body.response_format';
-    checkFields(format, ['type', 'mime_type', 'schema'], path);
+    check(isRecord(format), `${path} must be an object`);
     check(format.type === 'text', `${path}.type must be text`);
     check(format.mime_type === 'application/json', `${path}.mime_type must be application/json`);
-    validateSchema(format.schema, `${path}.schema`);
+    // Native pass-through: extra wrapper keys are preserved and the schema has
+    // no keyword/depth allowlist.
+    if (Object.hasOwn(format, 'schema')) check(isRecord(format.schema), `${path}.schema must be a JSON Schema object`);
 }
 
 function digest(value) {
     return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function headerDigest(headers) {
+    const ordered = Object.entries(headers).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return digest(ordered);
+}
+
+function legacyHeaderDigest(meta) {
+    if (meta?.headersDigest !== undefined) return meta.headersDigest;
+    return headerDigest(normalizeUserHeaders(
+        meta?.quotaProject !== undefined ? { 'x-goog-user-project': meta.quotaProject } : {}));
 }
 
 function isSafeJson(value, depth = 0) {
@@ -405,7 +390,8 @@ function bindDeferredContinuation(row, meta, nextMeta, request, chatId, model, k
     check(row?.kind === kind && (kind === 'main' || kind === 'aux') && row.status === 'done' && row.claimed
         && row.batch_cancel_requested_at == null
         && row.batch_provider === VERTEX_DEFERRED && row.chat_id === chatId && row.model === model
-        && row.target_origin === nextMeta.jobsUrl && meta.jobsUrl === nextMeta.jobsUrl && meta.quotaProject === nextMeta.quotaProject
+        && row.target_origin === nextMeta.jobsUrl && meta.jobsUrl === nextMeta.jobsUrl
+        && legacyHeaderDigest(meta) === nextMeta.headersDigest
         && (kind === 'aux' || (typeof row.generation_id === 'string' && row.generation_id === generationId))
         && meta.ref?.interactionId === request.interactionId && validToolState(previous) && previous.account === next.account
         && previous.declarations === next.declarations && previous.action === request.action && !previous.consumed
@@ -418,12 +404,11 @@ function bindDeferredContinuation(row, meta, nextMeta, request, chatId, model, k
 
 function validateDeferredPayload(arg, kind) {
     validateDeferredTarget(arg.adapterKind, arg.jobsUrl, arg.model);
-    if (arg.headers !== undefined) checkFields(arg.headers, ['x-goog-user-project'], 'headers');
-    const quotaProject = arg.headers?.['x-goog-user-project'];
-    validateQuotaProject(quotaProject);
+    const headers = normalizeUserHeaders(arg.headers);
     validateExtractJson(arg.extractJson, kind);
     const body = arg.body;
-    checkFields(body, ['model', 'input', 'system_instruction', 'generation_config', 'response_format', 'service_tier', 'background', 'store', 'stream', 'tools', 'previous_interaction_id'], 'body');
+    check(isRecord(body), 'body must be an object');
+    check(body.toolConfig === undefined, 'body.toolConfig is unsupported');
     check(body.model === arg.model, 'body.model does not match the request');
     check(body.service_tier === 'deferred', 'body.service_tier must be deferred');
     check(body.background === true, 'body.background must be true');
@@ -432,7 +417,7 @@ function validateDeferredPayload(arg, kind) {
     const { tool, continuation } = validateToolRequest(arg, kind, body);
     if (!continuation) validateInput(body.input);
     check(body.system_instruction === undefined || typeof body.system_instruction === 'string', 'body.system_instruction must be text');
-    if (body.generation_config !== undefined) validateGenerationConfig(body.generation_config, arg.model);
+    if (body.generation_config !== undefined) validateGenerationConfig(body.generation_config);
     if (body.response_format !== undefined) validateResponseFormat(body.response_format);
     const serialized = JSON.stringify(body);
     check(Buffer.byteLength(serialized, 'utf8') <= MAX_BODY_BYTES, 'request exceeds the 9.75 MiB limit');
@@ -444,25 +429,35 @@ function validateDeferredPayload(arg, kind) {
     return {
         adapterKind: VERTEX_DEFERRED,
         targetOrigin: arg.jobsUrl,
-        meta: { jobsUrl: arg.jobsUrl, quotaProject, extractJson: arg.extractJson, tool },
-        credential: { serviceAccountJson: arg.serviceAccountJson },
+        meta: { jobsUrl: arg.jobsUrl, extractJson: arg.extractJson, tool, headersDigest: headerDigest(headers) },
+        credential: { serviceAccountJson: arg.serviceAccountJson, headers },
         submitPayload: { body: serialized },
         continuation,
     };
 }
 
-function validateDeferredResume(row, meta, serviceAccountJson) {
+function validateDeferredResume(row, meta, credential) {
     validateDeferredTarget(row.adapter_kind, meta.jobsUrl, row.model);
     check(meta.provider === VERTEX_DEFERRED && meta.jobsUrl === row.target_origin, 'stored endpoint does not match');
     check(validInteractionId(meta.ref?.interactionId), 'invalid stored interaction id');
-    validateQuotaProject(meta.quotaProject);
     validateExtractJson(meta.extractJson, row.kind);
+    // New rows keep the exact original header map in the credential; older
+    // rows stored only x-goog-user-project in batch_meta as a compatibility
+    // fallback. Validate either before any OAuth token is minted.
+    const storedHeaders = credential.headers !== undefined
+        ? credential.headers
+        : (meta.quotaProject !== undefined ? { 'x-goog-user-project': meta.quotaProject } : {});
+    const headers = normalizeUserHeaders(storedHeaders);
+    if (meta.headersDigest !== undefined) {
+        check(meta.headersDigest === headerDigest(headers), 'stored gateway headers do not match');
+    }
     if (meta.tool !== undefined) {
         const tool = meta.tool;
         check((row.kind === 'main' || row.kind === 'aux') && validToolState(tool)
-            && tool.account === digest(parseServiceAccountJson(serviceAccountJson).clientEmail)
+            && tool.account === digest(parseServiceAccountJson(credential.serviceAccountJson).clientEmail)
             && tool.action === undefined && tool.consumed === undefined, 'invalid stored tool job metadata');
     }
+    return headers;
 }
 
 function textParts(value) {
@@ -555,9 +550,12 @@ function httpFailure(prefix, status) {
     return `${prefix} HTTP ${status}${hint ? `: ${hint}` : ''}`;
 }
 
-function createVertexDeferredAdapter({ jobsUrl, quotaProject, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate, initialPollMs = 5000 }) {
+function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate, initialPollMs = 5000 }) {
     let nextPollMs = initialPollMs;
     const answered = tool && new Set(tool.answered);
+    // Caller headers for the configured gateway only (validated by the job
+    // layer). Never forwarded to the OAuth token exchange.
+    const customHeaders = isRecord(headers) ? headers : {};
 
     async function call(url, method, signal, body, cancel = false) {
         let token;
@@ -578,9 +576,9 @@ function createVertexDeferredAdapter({ jobsUrl, quotaProject, body, tool, previo
             result = await request(fetchImpl, url, {
                 method, signal, body, redirect: 'manual',
                 headers: {
+                    ...customHeaders,
                     Authorization: `Bearer ${token}`,
                     ...(method === 'POST' && { 'Content-Type': 'application/json; charset=utf-8' }),
-                    ...(quotaProject && { 'x-goog-user-project': quotaProject }),
                 },
             });
         } catch {

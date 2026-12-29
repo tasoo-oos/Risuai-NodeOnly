@@ -691,6 +691,279 @@ describe('model-jobs batch runner paths', () => {
         expect(calls).toEqual([])
     })
 
+    it('forwards validated custom headers to Vertex gateway calls only and clears them at terminal', async () => {
+        const saveDir = tempDir('vertex-custom-headers')
+        const { fetchImpl, calls, count } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            ...vertexSubmitRoutes(),
+            [is(`${API_ROOT}/${JOB_NAME}`), () => json({
+                state: 'JOB_STATE_SUCCEEDED', echo: 'private-proxy-option quota-project',
+            })],
+            ...gcsRoutes(
+                { '': { items: [{ name: `${OUTPUT_DIR}/predictions.jsonl` }] } },
+                { [`${OUTPUT_DIR}/predictions.jsonl`]: `${JSON.stringify({ response: GEMINI_RESPONSE })}\n` },
+            ),
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const created = await store.createBatchJob(vertexArgs('chat-vertex-custom-headers', {
+            headers: { 'X-My-Proxy-Option': 'private-proxy-option', 'x-goog-user-project': 'quota-project' },
+        }))
+        expect(created.error).toBeUndefined()
+        await waitFor(store, created.jobId, ['done'])
+        expect(readRow(saveDir, created.jobId)!.batch_credential).toBeNull()
+        expect(count(JOBS_URL)).toBe(1)
+        expect(count(`${API_ROOT}/${JOB_NAME}`)).toBe(1)
+        for (const { url, init } of calls) {
+            const headers = new Headers(init?.headers)
+            const gateway = url === JOBS_URL || url === `${API_ROOT}/${JOB_NAME}`
+            expect(headers.get('x-my-proxy-option')).toBe(gateway ? 'private-proxy-option' : null)
+            expect(headers.get('x-goog-user-project')).toBe(gateway ? 'quota-project' : null)
+        }
+        expect(JSON.stringify(store.getJob(created.jobId))).not.toMatch(/private-proxy-option|quota-project/)
+        expect(String(readRow(saveDir, created.jobId)!.batch_meta)).not.toMatch(/private-proxy-option|quota-project/)
+    })
+
+    it('resumes a Vertex batch from stored gateway headers outside OAuth and GCS', async () => {
+        const saveDir = tempDir('resume-vertex-headers')
+        const meta = vertexMeta()
+        seedBatchRow(saveDir, {
+            id: 'resume-vertex-headers',
+            provider: 'vertex-gemini',
+            meta,
+            targetOrigin: meta.jobsUrl,
+            credential: JSON.stringify({
+                serviceAccountJson: SERVICE_ACCOUNT_JSON,
+                headers: { 'x-my-proxy-option': 'private-proxy-option', 'x-goog-user-project': 'quota-project' },
+            }),
+        })
+        const { fetchImpl, calls } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            [is(`${API_ROOT}/${JOB_NAME}`), () => json({ state: 'JOB_STATE_SUCCEEDED' })],
+            ...gcsRoutes(
+                { '': { items: [{ name: `${OUTPUT_DIR}/predictions.jsonl` }] } },
+                { [`${OUTPUT_DIR}/predictions.jsonl`]: `${JSON.stringify({ response: GEMINI_RESPONSE })}\n` },
+            ),
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        await waitFor(store, 'resume-vertex-headers', ['done'])
+        for (const { url, init } of calls) {
+            const headers = new Headers(init?.headers)
+            const gateway = url === `${API_ROOT}/${JOB_NAME}`
+            expect(headers.get('x-my-proxy-option')).toBe(gateway ? 'private-proxy-option' : null)
+            expect(headers.get('x-goog-user-project')).toBe(gateway ? 'quota-project' : null)
+        }
+        expect(readRow(saveDir, 'resume-vertex-headers')!.batch_credential).toBeNull()
+        expect(JSON.stringify(store.getJob('resume-vertex-headers'))).not.toMatch(/private-proxy-option|quota-project/)
+    })
+
+    it('rejects unsafe stored Vertex gateway headers before OAuth on resume', () => {
+        const saveDir = tempDir('resume-vertex-bad-headers')
+        const meta = vertexMeta()
+        seedBatchRow(saveDir, {
+            id: 'resume-vertex-bad-headers',
+            provider: 'vertex-gemini',
+            meta,
+            targetOrigin: meta.jobsUrl,
+            credential: JSON.stringify({
+                serviceAccountJson: SERVICE_ACCOUNT_JSON,
+                headers: { Authorization: 'private-token' },
+            }),
+        })
+        const { fetchImpl, calls } = fakeFetch([])
+        const store = makeStore(saveDir, fetchImpl)
+        expect(store.getJob('resume-vertex-bad-headers')).toMatchObject({
+            status: 'failed', claimed: false, error: expect.stringContaining('headers'),
+        })
+        expect(store.getJob('resume-vertex-bad-headers').error).not.toContain('private-token')
+        expect(readRow(saveDir, 'resume-vertex-bad-headers')!.batch_credential).toBeNull()
+        expect(calls).toEqual([])
+    })
+
+    it('rejects unsafe custom headers before creating a Vertex batch', async () => {
+        const saveDir = tempDir('vertex-bad-headers')
+        const { fetchImpl, calls } = fakeFetch([])
+        const store = makeStore(saveDir, fetchImpl)
+        for (const headers of [
+            { Authorization: 'private-token' }, { 'x-goog-user-project': 'bad\nvalue' },
+            { 'content-type': 'application/json' }, { 'X-My-Proxy-Option': 5 },
+        ]) {
+            const result = await store.createBatchJob(vertexArgs('chat-vertex-bad-headers', { headers }))
+            expect(result).toMatchObject({ httpStatus: 400, error: expect.stringContaining('headers') })
+            expect(result.error).not.toContain('private')
+        }
+        expect(calls).toEqual([])
+        expect(store.listJobs('active')).toEqual([])
+    })
+
+    it('rejects a Vertex gateway create redirect without following it or re-forwarding custom headers', async () => {
+        const saveDir = tempDir('vertex-redirect')
+        const secret = 'private-proxy-option'
+        const { fetchImpl, calls } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            [(url) => url.startsWith(GCS_UPLOAD), () => json({ name: 'input' })],
+            [is(JOBS_URL), () => new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } })],
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const result = await store.createBatchJob(vertexArgs('chat-vertex-redirect', {
+            headers: { 'X-My-Proxy-Option': secret },
+        }))
+        expect(result).toMatchObject({ httpStatus: 502, error: expect.stringContaining('redirect') })
+        expect(result.error).not.toContain(secret)
+        expect(calls.find(({ url }) => url === JOBS_URL)?.init?.redirect).toBe('manual')
+        expect(calls.some(({ url }) => url.startsWith('https://evil.example'))).toBe(false)
+        expect(JSON.stringify(result)).not.toContain(secret)
+        expect(String(readRow(saveDir, result.jobId)!.batch_meta)).not.toContain(secret)
+    })
+
+    it('rejects a Vertex gateway poll redirect on resume without following it', async () => {
+        const saveDir = tempDir('vertex-poll-redirect')
+        const meta = vertexMeta()
+        const secret = 'private-proxy-option'
+        seedBatchRow(saveDir, {
+            id: 'vertex-poll-redirect',
+            provider: 'vertex-gemini',
+            meta,
+            targetOrigin: meta.jobsUrl,
+            credential: JSON.stringify({
+                serviceAccountJson: SERVICE_ACCOUNT_JSON,
+                headers: { 'x-my-proxy-option': secret },
+            }),
+        })
+        const { fetchImpl, calls } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            [is(`${API_ROOT}/${JOB_NAME}`), () => new Response(null, {
+                status: 307, headers: { location: 'https://evil.example/steal' },
+            })],
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const job = await waitFor(store, 'vertex-poll-redirect', ['failed'])
+        expect(job.error).toContain('redirect')
+        expect(calls.find(({ url }) => url === `${API_ROOT}/${JOB_NAME}`)?.init?.redirect).toBe('manual')
+        expect(calls.some(({ url }) => url.startsWith('https://evil.example'))).toBe(false)
+        expect(JSON.stringify(job)).not.toContain(secret)
+        expect(String(readRow(saveDir, 'vertex-poll-redirect')!.batch_meta)).not.toContain(secret)
+    })
+
+    it('redacts echoed custom header values from Vertex provider error surfaces', async () => {
+        const saveDir = tempDir('vertex-echo')
+        const secret = 'private-proxy-option'
+        const { fetchImpl } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            [(url) => url.startsWith(GCS_UPLOAD), () => json({ name: 'input' })],
+            [is(JOBS_URL), () => text(`gateway echoed ${secret}`, 400)],
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const result = await store.createBatchJob(vertexArgs('chat-vertex-echo', {
+            headers: { 'X-My-Proxy-Option': secret },
+        }))
+        expect(result).toMatchObject({ httpStatus: 502, error: expect.stringContaining('[REDACTED]') })
+        expect(result.error).not.toContain(secret)
+        expect(JSON.stringify(result)).not.toContain(secret)
+        expect(String(readRow(saveDir, result.jobId)!.batch_meta)).not.toContain(secret)
+    })
+
+    it('redacts echoed custom header values in Vertex job failure messages', async () => {
+        const saveDir = tempDir('vertex-status-echo')
+        const secret = 'private-proxy-option'
+        const { fetchImpl } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            ...vertexSubmitRoutes(),
+            [is(`${API_ROOT}/${JOB_NAME}`), () => json({
+                state: 'JOB_STATE_FAILED', error: { message: `provider echoed ${secret}` },
+            })],
+            ...gcsRoutes({ '': { items: [] } }, {}),
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const created = await store.createBatchJob(vertexArgs('chat-vertex-status-echo', {
+            headers: { 'X-My-Proxy-Option': secret },
+        }))
+        const job = await waitFor(store, created.jobId, ['failed'])
+        expect(job.error).toContain('[REDACTED]')
+        expect(job.error).not.toContain(secret)
+        expect(JSON.stringify(job)).not.toContain(secret)
+        expect(String(readRow(saveDir, created.jobId)!.batch_meta)).not.toContain(secret)
+    })
+
+    it('requires HTTPS for Vertex Batch gateway custom headers on create', async () => {
+        const saveDir = tempDir('vertex-http-headers')
+        const httpRoot = 'http://vertex-gateway.example/v1'
+        const { fetchImpl, calls } = fakeFetch([])
+        const store = makeStore(saveDir, fetchImpl)
+        const result = await store.createBatchJob(vertexArgs('chat-vertex-http-headers', {
+            apiRoot: httpRoot,
+            jobsUrl: `${httpRoot}/projects/p/locations/us-central1/batchPredictionJobs`,
+            headers: { 'X-My-Proxy-Option': 'private-proxy-option' },
+        }))
+        expect(result).toMatchObject({ httpStatus: 400, error: expect.stringContaining('HTTPS') })
+        expect(result.error).not.toContain('private-proxy-option')
+        expect(calls).toEqual([])
+        expect(store.listJobs('active')).toEqual([])
+    })
+
+    it('requires HTTPS for stored Vertex Batch gateway custom headers on resume', () => {
+        const saveDir = tempDir('vertex-http-resume')
+        const httpRoot = 'http://vertex-gateway.example/v1'
+        const meta = vertexMeta(httpRoot)
+        seedBatchRow(saveDir, {
+            id: 'vertex-http-resume',
+            provider: 'vertex-gemini',
+            meta,
+            targetOrigin: meta.jobsUrl,
+            credential: JSON.stringify({
+                serviceAccountJson: SERVICE_ACCOUNT_JSON,
+                headers: { 'x-my-proxy-option': 'private-proxy-option' },
+            }),
+        })
+        const { fetchImpl, calls } = fakeFetch([])
+        const store = makeStore(saveDir, fetchImpl)
+        expect(store.getJob('vertex-http-resume')).toMatchObject({
+            status: 'failed', claimed: false, error: expect.stringContaining('HTTPS'),
+        })
+        expect(store.getJob('vertex-http-resume').error).not.toContain('private-proxy-option')
+        expect(readRow(saveDir, 'vertex-http-resume')!.batch_credential).toBeNull()
+        expect(calls).toEqual([])
+    })
+
+    it('redacts repeated short custom header values in one pass without exponential growth', async () => {
+        const saveDir = tempDir('vertex-redact-growth')
+        const headers: Record<string, string> = {}
+        for (let i = 0; i < 63; i++) headers[`X-Rep-${i}`] = 'E'
+        headers['X-Meta'] = '.*'
+        const body = 'E'.repeat(1000)
+        const { fetchImpl } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            [(url) => url.startsWith(GCS_UPLOAD), () => json({ name: 'input' })],
+            [is(JOBS_URL), () => text(body, 400)],
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const result = await store.createBatchJob(vertexArgs('chat-vertex-redact-growth', { headers }))
+        expect(result).toMatchObject({ httpStatus: 502, error: expect.stringContaining('[REDACTED]') })
+        expect(result.error.length).toBeLessThan(20_000)
+        expect((result.error.match(/\[REDACTED\]/g) || []).length).toBe(1000)
+        expect(JSON.stringify(result).length).toBeLessThan(50_000)
+    })
+
+    it('does not redact real Vertex model answers that match a custom header value', async () => {
+        const saveDir = tempDir('vertex-answer-redaction')
+        const headerValue = 'vertex answer'
+        const { fetchImpl } = fakeFetch([
+            [is(TOKEN_URL), () => json({ access_token: 'tok', expires_in: 3600 })],
+            ...vertexSubmitRoutes(),
+            [is(`${API_ROOT}/${JOB_NAME}`), () => json({ state: 'JOB_STATE_SUCCEEDED' })],
+            ...gcsRoutes(
+                { '': { items: [{ name: `${OUTPUT_DIR}/predictions.jsonl` }] } },
+                { [`${OUTPUT_DIR}/predictions.jsonl`]: `${JSON.stringify({ response: GEMINI_RESPONSE })}\n` },
+            ),
+        ])
+        const store = makeStore(saveDir, fetchImpl)
+        const created = await store.createBatchJob(vertexArgs('chat-vertex-answer-redaction', {
+            headers: { 'X-My-Proxy-Option': headerValue },
+        }))
+        await waitFor(store, created.jobId, ['done'])
+        expect(JSON.parse(fs.readFileSync(store.journalPath(created.jobId), 'utf-8'))).toEqual(GEMINI_RESPONSE)
+        expect(String(readRow(saveDir, created.jobId)!.batch_meta)).not.toContain(headerValue)
+    })
+
     it('fails rows that cannot be resumed as unclaimed and clears their credential', async () => {
         const saveDir = tempDir('resume-broken')
         seedBatchRow(saveDir, {

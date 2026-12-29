@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'vitest'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
-import { buildPreparedRequest, buildPresetHeaders } from './buildRequest'
+import {
+    additionalParamsBodyOverrides, buildPreparedRequest, buildPresetHeaders, pickCustomRequestHeaders,
+    redactHeaderValues, redactHeaderValuesFromText,
+} from './buildRequest'
 import { ModelPresetAdapterError } from './error'
 
 function makeSnapshot(overrides: Partial<ResolvedModelProfileSnapshot> = {}): ResolvedModelProfileSnapshot {
@@ -1005,5 +1008,73 @@ describe('buildPreparedRequest — Vertex project/location resolution', () => {
                 expect(err.message).toMatch(/project/i)
             }
         }
+    })
+})
+
+describe('additionalParamsText safety and gateway header helpers', () => {
+    test('nested deletes remove only the requested leaf and keep sibling values', () => {
+        const preset = makePreset({
+            profileSnapshot: makeSnapshot({
+                defaults: { generationConfig: { maxOutputTokens: 100, temperature: 0.5, extra: { base: 'keep', gone: 1 } } },
+            }),
+            additionalParamsText: [
+                'generationConfig.maxOutputTokens={{none}}',
+                'generationConfig.extra.gone={{none}}',
+                'generationConfig.extra.flag=true',
+            ].join('\n'),
+        })
+        const result = buildPreparedRequest({ preset, credential: { apiKey: 'sk' } })
+        expect(result.body.generationConfig).toEqual({
+            temperature: 0.5,
+            extra: { base: 'keep', flag: true },
+        })
+    })
+
+    test('prototype path keys are ignored while literal JSON property names survive customBody', () => {
+        const preset = makePreset({
+            customBody: {
+                generationConfig: {
+                    nested: { constructor: { prototype: 'literal' }, prototype: 'also-literal' },
+                },
+            },
+            additionalParamsText: [
+                'generationConfig.__proto__.polluted=1',
+                'generationConfig.constructor.prototype.polluted=1',
+                'generationConfig.extra.prototype.polluted=1',
+            ].join('\n'),
+        })
+        const result = buildPreparedRequest({ preset, credential: { apiKey: 'sk' } })
+        expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+        expect(result.body.generationConfig).toEqual({
+            nested: { constructor: { prototype: 'literal' }, prototype: 'also-literal' },
+        })
+    })
+
+    test('additionalParamsBodyOverrides keeps typed values and deleted paths for later source precedence', () => {
+        const overrides = additionalParamsBodyOverrides([
+            'generationConfig.maxOutputTokens=300',
+            'generationConfig.extra.flag=true',
+            'generationConfig.extra.gone={{none}}',
+            'header::X-My-Proxy-Option=test',
+        ].join('\n'))
+        expect(overrides).toEqual({
+            body: { generationConfig: { maxOutputTokens: 300, extra: { flag: true } } },
+            deleted: ['generationConfig.extra.gone'],
+        })
+    })
+
+    test('custom header helpers accept safe values and redact single-pass without growth', () => {
+        const headers = { 'X-My-Proxy-Option': 'test', 'X-Other': 'E' }
+        expect(pickCustomRequestHeaders({
+            ...headers, Authorization: 'Bearer secret', 'Content-Type': 'text/plain',
+        })).toEqual(headers)
+        expect(() => pickCustomRequestHeaders({ 'X-Bad\n': 'x' })).toThrow(/Invalid custom request header/)
+        expect(() => pickCustomRequestHeaders({ 'X-Bad': 'line\nbreak' })).toThrow(/Invalid custom request header X-Bad/)
+        expect(() => pickCustomRequestHeaders({ ['__proto__']: 'x' })).toThrow(/Invalid custom request header/)
+        expect(redactHeaderValues(headers)).toEqual({ 'X-My-Proxy-Option': '[REDACTED]', 'X-Other': '[REDACTED]' })
+        const text = 'echo test and E and test again E'
+        const redacted = redactHeaderValuesFromText(text, headers)
+        expect(redacted).toBe('echo [REDACTED] and [REDACTED] and [REDACTED] again [REDACTED]')
+        expect(redacted.length).toBeLessThanOrEqual(text.length + 80)
     })
 })

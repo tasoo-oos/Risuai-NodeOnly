@@ -12,6 +12,117 @@ import {
     type VertexEndpointInput,
 } from './vertexEndpoint'
 
+const UNSAFE_PARAM_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const REQUEST_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const MAX_REQUEST_HEADER_NAME = 64
+const UNSAFE_HEADER_NAMES = new Set(['__proto__', 'constructor', 'prototype'])
+const MAX_CUSTOM_HEADER_VALUE = 8192
+const MAX_CUSTOM_HEADERS = 64
+const MAX_CUSTOM_HEADER_TOTAL = 32 * 1024
+const PROTECTED_REQUEST_HEADERS = new Set([
+    'authorization', 'proxy-authorization', 'x-goog-api-key', 'x-api-key', 'api-key',
+    'cookie', 'set-cookie', 'host', 'connection', 'keep-alive', 'te', 'trailer',
+    'transfer-encoding', 'upgrade', 'content-length', 'content-type',
+    'x-vertex-ai-llm-shared-request-type', 'x-vertex-ai-llm-request-type', 'x-goog-request-params',
+])
+export const REDACTED_REQUEST_HEADER = '[REDACTED]'
+
+function safeHeaderName(name: string): string {
+    return REQUEST_HEADER_NAME.test(name) ? name : '[invalid header]'
+}
+
+function isProviderControlledHeader(name: string): boolean {
+    const lower = name.toLowerCase()
+    return PROTECTED_REQUEST_HEADERS.has(lower) || lower.startsWith('proxy-') || lower.startsWith('risu-')
+}
+
+/** Headers the transport/provider owns, plus unsafe/oversized names a preset may never inject. */
+export function isProtectedRequestHeader(name: string): boolean {
+    return isProviderControlledHeader(name) || name.length > MAX_REQUEST_HEADER_NAME
+        || UNSAFE_HEADER_NAMES.has(name.toLowerCase())
+}
+
+/** Match the server's gateway-header boundary: printable ASCII, bounded size. */
+export function isValidCustomHeaderValue(value: unknown): boolean {
+    return typeof value === 'string' && value.length <= MAX_CUSTOM_HEADER_VALUE && /^[\x20-\x7e]*$/.test(value)
+}
+
+/** Safe, non-provider headers to forward on gateway calls (never credentials/GCS/OAuth). */
+export function pickCustomRequestHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+    const result: Record<string, string> = {}
+    for (const [name, value] of Object.entries(headers ?? {})) {
+        if (isProviderControlledHeader(name)) continue
+        if (typeof value !== 'string' || name.length > MAX_REQUEST_HEADER_NAME
+            || UNSAFE_HEADER_NAMES.has(name.toLowerCase())
+            || !REQUEST_HEADER_NAME.test(name) || !isValidCustomHeaderValue(value)) {
+            throw new ModelPresetAdapterError(
+                'invalid-request',
+                `Invalid custom request header ${safeHeaderName(name)}`,
+                { retryable: false, fallbackEligible: false },
+            )
+        }
+        Object.defineProperty(result, name, { value, writable: true, enumerable: true, configurable: true })
+    }
+    if (Object.keys(result).length > MAX_CUSTOM_HEADERS
+        || Object.entries(result).reduce((total, [name, value]) => total + name.length + value.length, 0) > MAX_CUSTOM_HEADER_TOTAL) {
+        throw new ModelPresetAdapterError(
+            'invalid-request',
+            'Too many or too large custom request headers',
+            { retryable: false, fallbackEligible: false },
+        )
+    }
+    return result
+}
+
+/** Display/log copy: header names stay visible, values never do. */
+export function redactHeaderValues(headers: Record<string, string> | undefined): Record<string, string> {
+    const result: Record<string, string> = {}
+    for (const name of Object.keys(headers ?? {})) {
+        Object.defineProperty(result, name, {
+            value: REDACTED_REQUEST_HEADER, writable: true, enumerable: true, configurable: true,
+        })
+    }
+    return result
+}
+
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Remove supplied header values from gateway-derived text in one bounded pass.
+ * Replacing the complete alternation once (never re-scanning the replacement)
+ * prevents a short/one-character value from amplifying repeated replacements.
+ */
+export function redactHeaderValuesFromText(
+    text: string,
+    headers: Record<string, string> | undefined,
+    replacement = REDACTED_REQUEST_HEADER,
+): string {
+    if (!text) return text
+    const values = [...new Set(Object.values(headers ?? {})
+        .filter((value): value is string => typeof value === 'string' && value.length > 0))]
+    if (values.length === 0) return text
+    values.sort((a, b) => b.length - a.length)
+    return text.replace(new RegExp(values.map(escapeRegExp).join('|'), 'g'), replacement)
+}
+
+function safeParamPath(key: string): string[] | null {
+    const parts = key.split('.')
+    return parts.every((part) => part.length > 0 && !UNSAFE_PARAM_KEYS.has(part)) ? parts : null
+}
+
+function defineParamValue(obj: Record<string, unknown>, key: string, value: unknown): void {
+    Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
+}
+
+// Object.assign hits the __proto__ setter and silently re-parents the target.
+// Define each own data property instead; nested JSON keys (constructor,
+// prototype, __proto__ as literal data) stay intact without prototype traversal.
+function assignOwnData(target: Record<string, unknown>, source: Record<string, unknown>): void {
+    for (const [key, value] of Object.entries(source)) defineParamValue(target, key, value)
+}
+
 export function buildPreparedRequest(ctx: AdapterRequestContext): AdapterPreparedRequest {
     return applyAuth(buildUnauthenticatedRequest(ctx), ctx.preset.profileSnapshot.auth, ctx.credential)
 }
@@ -55,7 +166,7 @@ export function buildUnauthenticatedRequest(ctx: Omit<AdapterRequestContext, 'cr
     }
 
     if (ctx.preset.customBody) {
-        Object.assign(body, structuredClone(ctx.preset.customBody))
+        assignOwnData(body, structuredClone(ctx.preset.customBody))
     }
     // Freeform "additional parameters" textarea (legacy customModels syntax).
     // Routes `header::` prefix to headers (buildPresetHeaders), everything else
@@ -123,7 +234,7 @@ function deleteHeader(headers: Record<string, string>, name: string): void {
 
 function setHeader(headers: Record<string, string>, name: string, value: string): void {
     deleteHeader(headers, name)
-    headers[name] = value
+    Object.defineProperty(headers, name, { value, writable: true, enumerable: true, configurable: true })
 }
 
 function resolveEndpointUrl(
@@ -245,18 +356,35 @@ function pickEffective(
 }
 
 function setNested(obj: Record<string, unknown>, path: string, value: unknown): void {
-    if (path.length === 0) return
-    const parts = path.split('.')
+    const parts = safeParamPath(path)
+    if (!parts) return
     let cur: Record<string, unknown> = obj
     for (let i = 0; i < parts.length - 1; i++) {
         const part = parts[i]
-        const next = cur[part]
+        const next = Object.prototype.hasOwnProperty.call(cur, part) ? cur[part] : undefined
         if (typeof next !== 'object' || next === null || Array.isArray(next)) {
-            cur[part] = {}
+            const child: Record<string, unknown> = {}
+            defineParamValue(cur, part, child)
+            cur = child
+            continue
         }
         cur = cur[part] as Record<string, unknown>
     }
-    cur[parts[parts.length - 1]] = value
+    defineParamValue(cur, parts[parts.length - 1], value)
+}
+
+function deleteNested(obj: Record<string, unknown>, path: string): void {
+    const parts = safeParamPath(path)
+    if (!parts) return
+    let cur: Record<string, unknown> = obj
+    for (let i = 0; i < parts.length - 1; i++) {
+        const part = parts[i]
+        if (!Object.prototype.hasOwnProperty.call(cur, part)) return
+        const next = cur[part]
+        if (typeof next !== 'object' || next === null || Array.isArray(next)) return
+        cur = next as Record<string, unknown>
+    }
+    delete cur[parts[parts.length - 1]]
 }
 
 // Apply the freeform textarea (one entry per line) to body+headers.
@@ -275,6 +403,7 @@ function applyAdditionalParamsText(
     body: Record<string, unknown> | undefined,
     headers: Record<string, string> | undefined,
     text: string,
+    onBody?: (op: 'set' | 'delete', key: string) => void,
 ): void {
     for (const raw of text.split('\n')) {
         const line = raw.trim()
@@ -293,29 +422,50 @@ function applyAdditionalParamsText(
         }
         if (!body) continue
         if (value === '{{none}}') {
-            delete body[key]
+            deleteNested(body, key)
+            onBody?.('delete', key)
             continue
         }
         if (value.startsWith('json::')) {
             try {
                 setNested(body, key, JSON.parse(value.slice(6)))
+                onBody?.('set', key)
             } catch {}
             continue
         }
         if ((value.startsWith('"') && value.endsWith('"')) ||
             (value.startsWith("'") && value.endsWith("'"))) {
             setNested(body, key, value.slice(1, -1))
+            onBody?.('set', key)
             continue
         }
         if (value === 'true' || value === 'false') {
             setNested(body, key, value === 'true')
+            onBody?.('set', key)
             continue
         }
         if (value === 'null') {
             setNested(body, key, null)
+            onBody?.('set', key)
             continue
         }
         const num = Number(value)
         setNested(body, key, Number.isNaN(num) ? value : num)
+        onBody?.('set', key)
     }
+}
+
+/** Typed body-only view of additionalParamsText (plus paths it deleted). */
+export function additionalParamsBodyOverrides(text: string | undefined): {
+    body: Record<string, unknown>
+    deleted: string[]
+} {
+    const body: Record<string, unknown> = {}
+    const deleted: string[] = []
+    if (typeof text === 'string' && text.trim().length > 0) {
+        applyAdditionalParamsText(body, undefined, text, (op, key) => {
+            if (op === 'delete') deleted.push(key)
+        })
+    }
+    return { body, deleted }
 }

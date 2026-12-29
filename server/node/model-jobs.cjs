@@ -29,6 +29,7 @@ const {
     createGoogleTokenProvider,
     hasRejectedGcsPrefix,
     isValidVertexJobName,
+    normalizeUserHeaders,
     parseServiceAccountJson,
 } = require('./batch-jobs.cjs');
 const {
@@ -61,6 +62,8 @@ const MODEL_JOB_MAX_RETAINED_TERMINAL = 50;
 const MODEL_JOB_MAX_RETAINED_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 const TERMINAL_STATUSES = ['done', 'failed', 'aborted'];
+const VERTEX_DEFERRED_SHARED_REQUEST_TYPE_HEADER = 'x-vertex-ai-llm-shared-request-type';
+const VERTEX_DEFERRED_RELAY_REJECTION = 'Gemini Deferred requests must use the batch job endpoint. Refresh this client and retry; no provider request was made.';
 
 function normalizeTimeoutMs(timeoutMs) {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -90,6 +93,24 @@ function isRecord(value) {
 
 function invalidArg(message) {
     return { error: message, httpStatus: 400 };
+}
+
+// A stale client can put a Gemini Deferred request on the ordinary relay with
+// the shared-request-type header still set. That could be a normal billed
+// GenerateContent call; reject it before any upstream work.
+function isDeferredRelayRequest(parsedTarget, headers) {
+    if (!isRecord(headers)) return false;
+    let pathname = parsedTarget.pathname;
+    try {
+        pathname = decodeURIComponent(pathname);
+    } catch { /* keep the raw path; the provider would reject malformed escapes too */ }
+    if (!/:(?:stream)?generateContent$/i.test(pathname)) return false;
+    for (const [name, value] of Object.entries(headers)) {
+        if (name.trim().toLowerCase() !== VERTEX_DEFERRED_SHARED_REQUEST_TYPE_HEADER) continue;
+        if (typeof value !== 'string') continue;
+        if (value.split(',').some((token) => token.trim().toLowerCase() === 'deferred')) return true;
+    }
+    return false;
 }
 
 function hasUnsafeUrlChars(value) {
@@ -187,7 +208,7 @@ function validateAnthropicBatchPayload(arg, customId) {
     };
 }
 
-function validateVertexBatchMetadata(arg, adapterKind, customId, stored = false) {
+function validateVertexBatchMetadata(arg, adapterKind, customId, stored = false, requireHttps = false) {
     if (adapterKind !== 'google-gemini') {
         throw new Error('Vertex batch jobs need the google-gemini adapter');
     }
@@ -198,6 +219,9 @@ function validateVertexBatchMetadata(arg, adapterKind, customId, stored = false)
     const jobsUrl = parseSafeHttpUrl(arg.jobsUrl, 'Vertex batch jobs URL', stored);
     if (apiRoot.origin !== jobsUrl.origin) {
         throw new Error('Vertex batch URL and API root must share an origin');
+    }
+    if (requireHttps && (apiRoot.protocol !== 'https:' || jobsUrl.protocol !== 'https:')) {
+        throw new Error('Vertex batch gateway must use HTTPS when custom headers are supplied');
     }
     if (!/\/v1(?:beta1)?$/.test(apiRoot.pathname.replace(/\/+$/, ''))) {
         throw new Error('Vertex batch API root must end in /v1 or /v1beta1');
@@ -238,7 +262,8 @@ function validateVertexBatchMetadata(arg, adapterKind, customId, stored = false)
 }
 
 function validateVertexBatchPayload(arg, customId) {
-    const validated = validateVertexBatchMetadata(arg, arg.adapterKind, customId);
+    const headers = normalizeUserHeaders(arg.headers);
+    const validated = validateVertexBatchMetadata(arg, arg.adapterKind, customId, false, Object.keys(headers).length > 0);
     if (!isRecord(arg.body)) throw new Error('Vertex batch request body is required');
     if (typeof arg.serviceAccountJson !== 'string' || arg.serviceAccountJson.length === 0) {
         throw new Error('Vertex batch needs a service account credential');
@@ -250,7 +275,7 @@ function validateVertexBatchPayload(arg, customId) {
     return {
         ...validated,
         adapterKind: 'google-gemini',
-        credential: { serviceAccountJson: arg.serviceAccountJson },
+        credential: { serviceAccountJson: arg.serviceAccountJson, headers },
         submitPayload: { body: arg.body },
     };
 }
@@ -855,10 +880,6 @@ function createModelJobs(opts = {}) {
     // Returns { jobId } or throws { httpStatus, message } style errors are
     // left to the route layer — this returns { error, status } instead.
     function createJob(arg) {
-        const chatId = typeof arg.chatId === 'string' ? arg.chatId : '';
-        if (!chatId) {
-            return { error: 'chatId is required', httpStatus: 400 };
-        }
         const targetUrl = typeof arg.targetUrl === 'string' ? arg.targetUrl.trim() : '';
         let parsedTarget;
         try {
@@ -868,6 +889,23 @@ function createModelJobs(opts = {}) {
         }
         if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
             return { error: 'Invalid target URL', httpStatus: 400 };
+        }
+        // A deferred header on the ordinary relay is always a stale-client
+        // misroute. 409 with no jobId/generationId makes the old makeJobFetch
+        // treat it as a busy conflict and fail closed instead of falling back
+        // to a direct provider request.  The new client can use the code and
+        // the actionable error to distinguish this from a real busy chat.
+        if (isDeferredRelayRequest(parsedTarget, arg.headers)) {
+            return {
+                error: VERTEX_DEFERRED_RELAY_REJECTION,
+                httpStatus: 409,
+                code: 'deferred_misroute',
+                retryable: false,
+            };
+        }
+        const chatId = typeof arg.chatId === 'string' ? arg.chatId : '';
+        if (!chatId) {
+            return { error: 'chatId is required', httpStatus: 400 };
         }
         // LLM generation requests are always POST with an optional pre-serialized
         // string body (jobFetch stringifies before sending) — reject anything else.
@@ -981,15 +1019,18 @@ function createModelJobs(opts = {}) {
                 rejectRedirects: row.batch_provider === VERTEX_DEFERRED,
             });
             if (row.batch_provider === VERTEX_DEFERRED) {
+                let headers;
                 if (!submitPayload) {
                     if (typeof meta.customId !== 'string' || !CUSTOM_ID_RE.test(meta.customId)) {
                         throw new Error('Invalid batch custom id');
                     }
-                    validateDeferredResume(row, meta, credential.serviceAccountJson);
+                    headers = validateDeferredResume(row, meta, credential);
+                } else {
+                    headers = normalizeUserHeaders(credential.headers);
                 }
                 return createVertexDeferredAdapter({
                     jobsUrl: meta.jobsUrl,
-                    quotaProject: meta.quotaProject,
+                    headers,
                     body: submitPayload?.body,
                     tool: meta.tool,
                     previousInteractionId: continuation?.interactionId,
@@ -999,8 +1040,10 @@ function createModelJobs(opts = {}) {
                     now,
                 });
             }
+            const headers = normalizeUserHeaders(credential.headers);
             if (!submitPayload) {
-                const validated = validateVertexBatchMetadata(meta, row.adapter_kind, meta.customId, true);
+                const validated = validateVertexBatchMetadata(meta, row.adapter_kind, meta.customId, true,
+                    Object.keys(headers).length > 0);
                 // Older rows may predate target_origin. When recorded, it
                 // must agree with the endpoint selected at submission.
                 if (row.target_origin != null && row.target_origin !== validated.targetOrigin) {
@@ -1016,6 +1059,7 @@ function createModelJobs(opts = {}) {
                 apiRoot: meta.apiRoot,
                 modelPath: meta.modelPath,
                 output: meta.output,
+                headers,
                 body: submitPayload?.body,
                 customId: meta.customId,
                 getToken: tokenProvider.getToken,
@@ -1792,7 +1836,13 @@ function createModelJobs(opts = {}) {
                 timeoutMs: req.body?.timeoutMs
             });
             if (result.error) {
-                res.status(result.httpStatus).send({ error: result.error, jobId: result.jobId, generationId: result.generationId });
+                res.status(result.httpStatus).send({
+                    error: result.error,
+                    ...(result.code !== undefined && { code: result.code }),
+                    ...(result.retryable !== undefined && { retryable: result.retryable }),
+                    ...(result.jobId !== undefined && { jobId: result.jobId }),
+                    ...(result.generationId !== undefined && { generationId: result.generationId }),
+                });
                 return;
             }
             res.send({ jobId: result.jobId });

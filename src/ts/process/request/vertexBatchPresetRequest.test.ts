@@ -12,6 +12,8 @@ const h = vi.hoisted(() => ({
     fetchNative: vi.fn(),
     recordRequestLog: vi.fn(),
     callTool: vi.fn(),
+    alertConfirm: vi.fn(),
+    forceDeferredFalse: false,
     tokenCalls: 0,
     db: {} as Record<string, unknown>,
 }))
@@ -53,6 +55,18 @@ vi.mock('src/ts/plugins/plugins.svelte', () => ({
     pluginProcess: {},
     pluginV2: { replacerbeforeRequest: new Map(), replacerafterRequest: new Map() },
 }))
+vi.mock('src/ts/alert', () => ({
+    alertConfirm: (...args: unknown[]) => h.alertConfirm(...args),
+    notifyInfo: vi.fn(),
+    notifyError: vi.fn(),
+    notifySuccess: vi.fn(),
+    alertError: vi.fn(),
+    alertNormal: vi.fn(),
+    alertInput: vi.fn(),
+    alertWait: vi.fn(),
+    alertClear: vi.fn(),
+    waitAlert: async () => {},
+}))
 vi.mock('../mcp/mcp', () => ({
     getTools: async () => [],
     callTool: (...args: unknown[]) => h.callTool(...args),
@@ -74,14 +88,27 @@ vi.mock('src/ts/preset/adapter/googleServiceAccount/cache', async (importOrigina
     ...(await importOriginal<typeof import('src/ts/preset/adapter/googleServiceAccount/cache')>()),
     getDefaultServiceAccountTokenCache: () => tokenCache,
 }))
+vi.mock('src/ts/preset/registry/vertexBatchTier', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('src/ts/preset/registry/vertexBatchTier')>()
+    return {
+        ...actual,
+        presetSelectsVertexDeferred: (preset: ModelPreset) =>
+            h.forceDeferredFalse ? false : actual.presetSelectsVertexDeferred(preset),
+    }
+})
 
-const { requestModelPreset, createPresetBatchJobResponse, testModelPreset } = await import('./request')
+const {
+    requestModelPreset, createPresetBatchJobResponse, testModelPreset, confirmCustomVertexEndpoint,
+} = await import('./request')
 const genState = await import('src/ts/process/generationState')
 
 beforeEach(() => {
     h.fetchNative.mockReset()
     h.recordRequestLog.mockReset()
     h.callTool.mockReset()
+    h.alertConfirm.mockReset().mockResolvedValue(true)
+    h.forceDeferredFalse = false
+    try { globalThis.localStorage?.removeItem('risu.vertexCustomBases.v1') } catch { /* optional */ }
     h.tokenCalls = 0
     h.db = {}
 })
@@ -248,7 +275,7 @@ describe('requestModelPreset — Vertex batch preview', () => {
             },
         })
         expect(preview.headers).toEqual({
-            Authorization: 'Bearer ya29.preset',
+            Authorization: '[REDACTED]',
             'Content-Type': 'application/json',
         })
         expect(preview.input.uri).toBe('gs://farm-bucket/risu-batch/preview/input.jsonl')
@@ -766,8 +793,8 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         conflict.customHeaders = { 'x-vertex-ai-llm-shared-request-type': 'batch' }
         const apiKey = deferredPreset()
         apiKey.profileSnapshot.auth = { ...apiKey.profileSnapshot.auth, kind: 'x-goog-api-key' }
-        const unsupportedConfig = deferredPreset()
-        unsupportedConfig.customBody = { generationConfig: { topK: 10 } }
+        const protectedTools = deferredPreset()
+        protectedTools.customBody = { tools: [{ name: 'private-tool' }] }
         const argument = () => requestArg({ realChatId: 'test-chat' })
         const transport = vi.fn()
         const originalFetch = globalThis.fetch
@@ -775,7 +802,7 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         try {
             for (const [preset, message] of [
                 [regional, 'global endpoint'], [conflict, 'conflicting Shared Request Type'],
-                [apiKey, 'Google service account'], [unsupportedConfig, 'generationConfig.topK'],
+                [apiKey, 'Google service account'], [protectedTools, 'tools are controlled'],
             ] as const) {
                 expect(await requestModelPreset(argument(), preset)).toMatchObject({ type: 'fail', noRetry: true, result: expect.stringContaining(message) })
             }
@@ -806,6 +833,7 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
             preset.userValues.endpointUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/publishers/google/models'
             preset.customHeaders = { 'x-goog-user-project': 'quota-proj' }
             preset.customBody = { generationConfig: { topK: 32 }, safetySettings: [] }
+            preset.additionalParamsText = 'header::X-My-Proxy-Option=test'
             preset.deferredOmitUnsupportedSampling = true
             preset.promptCaching = { enabled: true }
             const res = await requestModelPreset(requestArg({ realChatId: 'main-chat-id', chatId: 'main-gen-id',
@@ -814,8 +842,13 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
                 }],
             }), preset, null, 'memory')
             expect(res).toMatchObject({ type: 'success', result: 'OK', noRetry: true })
+            expect(h.alertConfirm).toHaveBeenCalledTimes(1)
+            expect(h.alertConfirm.mock.calls[0][0]).toContain('https://proxy.example.com/vertex/v1')
+            expect(h.alertConfirm.mock.calls[0][0]).not.toContain('private_key')
+            expect(globalThis.localStorage?.getItem('risu.vertexCustomBases.v1')).toContain('https://proxy.example.com/vertex/v1')
             expect(created[0]).toMatchObject({ kind: 'aux', chatId: expect.stringMatching(/^aux-/),
-                jobsUrl: 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/interactions', headers: { 'x-goog-user-project': 'quota-proj' },
+                jobsUrl: 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/interactions',
+                headers: { 'x-goog-user-project': 'quota-proj', 'X-My-Proxy-Option': 'test' },
                 body: { response_format: { type: 'text', mime_type: 'application/json', schema: { type: 'object' } },
                     input: [{ type: 'user_input', content: [{ type: 'text', text: 'Read attached' },
                         { type: 'document', mime_type: 'application/pdf', data: 'cHJpdmF0ZQ==' }] }],
@@ -828,7 +861,10 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
             })
             const preview = await requestModelPreset(requestArg({ previewBody: true }), preset)
             expect(preview).toMatchObject({ type: 'success', result: expect.stringMatching(/generationConfig\.topK.*explicit prompt caching/) })
-            expect(JSON.stringify(h.recordRequestLog.mock.calls)).not.toMatch(/cHJpdmF0ZQ==|private_key|quota-proj/)
+            if (preview.type !== 'success') throw new Error(JSON.stringify(preview))
+            expect(preview.result).toContain('[REDACTED]')
+            expect(preview.result).not.toContain('"test"')
+            expect(JSON.stringify(h.recordRequestLog.mock.calls)).not.toMatch(/cHJpdmF0ZQ==|private_key|quota-proj|X-My-Proxy-Option":"test/)
             expect(preset.customBody).toHaveProperty('generationConfig.topK', 32)
             expect(await testModelPreset(deferredPreset(), 'preset test')).toMatchObject({ ok: true, message: '{"answer":"OK"}' })
             expect(created[1]).toMatchObject({ kind: 'aux', chatId: expect.stringMatching(/^aux-/) })
@@ -836,6 +872,139 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
             expect(h.tokenCalls).toBe(0)
             expect(h.fetchNative).not.toHaveBeenCalled()
         } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('additionalParamsText overrides customBody native generation_config while preserving nested/plugin values', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-merged' })
+            }
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        const interceptor = {
+            id: 'deferred-merge-test',
+            callback: async (body: any) => ({
+                ...body,
+                generationConfig: {
+                    ...(body.generationConfig ?? {}),
+                    extra: { ...(body.generationConfig?.extra ?? {}), plugin: 'keep' },
+                },
+            }),
+        }
+        bodyIntercepterStore.push(interceptor)
+        try {
+            const preset = deferredPreset()
+            preset.customBody = {
+                generation_config: { max_output_tokens: 100, extra: { base: 'keep', drop: 'gone' } },
+            }
+            preset.additionalParamsText = [
+                'generationConfig.maxOutputTokens=300',
+                'generationConfig.extra.flag=true',
+                'generationConfig.extra.drop={{none}}',
+            ].join('\n')
+            const res = await requestModelPreset(requestArg({ realChatId: 'main-chat', chatId: 'main-gen' }), preset)
+            expect(res.type).toBe('job')
+            expect(created).toHaveLength(1)
+            expect(created[0].body.generation_config).toMatchObject({
+                max_output_tokens: 300,
+                extra: { base: 'keep', flag: true, plugin: 'keep' },
+            })
+            expect(created[0].body.generation_config.extra).not.toHaveProperty('drop')
+
+            const preview = await requestModelPreset(requestArg({ previewBody: true }), preset)
+            expect(preview.type).toBe('success')
+            if (preview.type !== 'success') throw new Error(JSON.stringify(preview))
+            const previewBody = JSON.parse(preview.result).body
+            expect(previewBody.generation_config).toMatchObject({
+                max_output_tokens: 300,
+                extra: { base: 'keep', flag: true },
+            })
+            expect(previewBody.generation_config.extra).not.toHaveProperty('drop')
+            expect(previewBody.generation_config.extra).not.toHaveProperty('plugin')
+        } finally {
+            bodyIntercepterStore.splice(bodyIntercepterStore.indexOf(interceptor), 1)
+            globalThis.fetch = originalFetch
+        }
+    })
+
+    test('fails closed before any online Vertex request when final headers select Deferred but the detector missed it', async () => {
+        h.db = { nodeOnlyServerSideRequests: false, showRequestStatus: false }
+        h.forceDeferredFalse = true
+        const originalFetch = globalThis.fetch
+        const globalFetch = vi.fn()
+        globalThis.fetch = globalFetch as unknown as typeof fetch
+        h.fetchNative.mockImplementation(async () => {
+            throw new Error('provider transport must not run')
+        })
+        try {
+            const preset = deferredPreset()
+            preset.useStreaming = true
+            const main = await requestModelPreset(requestArg({ realChatId: 'main-chat', chatId: 'main-gen' }), preset)
+            expect(main).toMatchObject({
+                type: 'fail', noRetry: true,
+                result: expect.stringMatching(/Deferred request to the ordinary online endpoint/),
+            })
+            const testResult = await testModelPreset(preset, 'hello')
+            expect(testResult).toMatchObject({
+                ok: false,
+                message: expect.stringMatching(/Deferred request to the ordinary online endpoint/),
+            })
+            const streaming = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen', useStreaming: true,
+            }), preset)
+            expect(streaming.type).toBe('streaming')
+            if (streaming.type === 'streaming') {
+                const reader = streaming.result.getReader()
+                await expect(reader.read()).rejects.toThrow(/Deferred request to the ordinary online endpoint/)
+            }
+            expect(globalFetch).not.toHaveBeenCalled()
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally {
+            h.forceDeferredFalse = false
+            h.fetchNative.mockReset()
+            globalThis.fetch = originalFetch
+        }
+    })
+
+    test('a body hook value wins over older customBody/additionalParams generation config values', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-hook-wins' })
+            }
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        const interceptor = {
+            id: 'deferred-hook-wins',
+            callback: async (body: any) => ({
+                ...body,
+                generationConfig: { ...(body.generationConfig ?? {}), maxOutputTokens: 500 },
+            }),
+        }
+        bodyIntercepterStore.push(interceptor)
+        try {
+            const preset = deferredPreset()
+            preset.customBody = { generation_config: { max_output_tokens: 100, extra: { base: 'keep' } } }
+            preset.additionalParamsText = 'generationConfig.maxOutputTokens=300\ngenerationConfig.extra.flag=true'
+            const res = await requestModelPreset(requestArg({ realChatId: 'main-chat', chatId: 'main-gen' }), preset)
+            expect(res.type).toBe('job')
+            expect(created[0].body.generation_config).toMatchObject({
+                max_output_tokens: 500,
+                extra: { base: 'keep', flag: true },
+            })
+        } finally {
+            bodyIntercepterStore.splice(bodyIntercepterStore.indexOf(interceptor), 1)
+            globalThis.fetch = originalFetch
+        }
     })
 
     test('runs a main tool chain on real chat/generation ids, claiming each action before MCP execution', async () => {
@@ -1092,5 +1261,65 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
             expect(h.tokenCalls).toBe(0)
             expect(h.fetchNative).not.toHaveBeenCalled()
         } finally { globalThis.fetch = originalFetch }
+    })
+})
+
+describe('requestModelPreset — custom Vertex gateway confirmation and transport', () => {
+    test('confirms custom HTTPS bases once locally and re-prompts when the base changes', async () => {
+        expect(await confirmCustomVertexEndpoint('https://aiplatform.googleapis.com/v1')).toBe(true)
+        expect(h.alertConfirm).not.toHaveBeenCalled()
+        h.alertConfirm.mockResolvedValueOnce(true)
+        expect(await confirmCustomVertexEndpoint('https://proxy.example.com/vertex/v1')).toBe(true)
+        expect(h.alertConfirm).toHaveBeenCalledTimes(1)
+        expect(h.alertConfirm.mock.calls[0][0]).toContain('https://proxy.example.com/vertex/v1')
+        expect(h.alertConfirm.mock.calls[0][0]).toMatch(/OAuth access token/)
+        expect(h.alertConfirm.mock.calls[0][0]).not.toMatch(/private_key|private key/i)
+        expect(globalThis.localStorage?.getItem('risu.vertexCustomBases.v1')).toContain('https://proxy.example.com/vertex/v1')
+        expect(await confirmCustomVertexEndpoint('https://proxy.example.com/vertex/v1/')).toBe(true)
+        expect(h.alertConfirm).toHaveBeenCalledTimes(1)
+        h.alertConfirm.mockResolvedValueOnce(false)
+        expect(await confirmCustomVertexEndpoint('https://proxy.example.com/other/v1')).toBe(false)
+        expect(h.alertConfirm).toHaveBeenCalledTimes(2)
+    })
+
+    test('browser Vertex Batch custom gateways use redirect:error and keep custom headers off GCS', async () => {
+        h.db = { nodeOnlyServerSideRequests: false, showRequestStatus: false }
+        const preset = vertexPreset({ sharedRequestType: 'batch', batchOutputUri: 'gs://farm-bucket/risu-batch' })
+        ;(preset.profileSnapshot.schema as any[]).push({
+            key: 'endpointUrl', type: 'string', label: 'Endpoint',
+            mapsTo: { target: 'custom', path: 'endpointUrl' },
+        })
+        preset.userValues.endpointUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/publishers/google/models'
+        preset.customHeaders = { 'X-My-Proxy-Option': 'test' }
+        const jobsUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/batchPredictionJobs'
+        const originalFetch = globalThis.fetch
+        const fetchCalls: { url: string; init?: RequestInit }[] = []
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            fetchCalls.push({ url, init })
+            if (url === jobsUrl) return jsonResponse({ name: JOB_NAME })
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        h.fetchNative.mockImplementation(async (url: string) => {
+            if (String(url).includes('/upload/storage/v1/')) return jsonResponse({ ok: true })
+            throw new Error(`unexpected native ${url}`)
+        })
+        try {
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real' }), preset)
+            expect(res.type).toBe('job')
+            const create = fetchCalls.find((call) => call.url === jobsUrl)
+            expect(create?.init?.redirect).toBe('error')
+            expect((create?.init?.headers as Record<string, string>)['X-My-Proxy-Option']).toBe('test')
+            expect(fetchCalls.some((call) => call.url === '/proxy2')).toBe(false)
+            expect(h.fetchNative.mock.calls.some(([url]) => String(url) === jobsUrl)).toBe(false)
+            const upload = h.fetchNative.mock.calls.find(([url]) => String(url).includes('/upload/storage/v1/'))
+            expect(upload).toBeDefined()
+            expect((upload?.[1] as { headers?: Record<string, string> })?.headers).not.toHaveProperty('X-My-Proxy-Option')
+            expect(h.alertConfirm).toHaveBeenCalledTimes(1)
+            expect(h.alertConfirm.mock.calls[0][0]).toContain('https://proxy.example.com/vertex/v1')
+        } finally {
+            globalThis.fetch = originalFetch
+            h.fetchNative.mockReset()
+        }
     })
 })

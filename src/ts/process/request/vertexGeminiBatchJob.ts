@@ -17,6 +17,9 @@ import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
 import { resolveAdapterCredential } from 'src/ts/preset/adapter/resolveCredential'
 import { getDefaultServiceAccountTokenCache } from 'src/ts/preset/adapter/googleServiceAccount/cache'
 import {
+    pickCustomRequestHeaders, redactHeaderValues, redactHeaderValuesFromText, REDACTED_REQUEST_HEADER,
+} from 'src/ts/preset/adapter/buildRequest'
+import {
     vertexBatchEndpointFromChatUrl,
     vertexBatchModelPath,
     type VertexBatchEndpoint,
@@ -252,14 +255,15 @@ export function previewVertexGeminiBatchRequest(
     }
 }
 
-// The preview shows only the auth header and the JSON content type: the other
-// prepared headers (e.g. the shared-request-type selector) are not sent on the
-// batch calls themselves.
+// The preview shows header names but never credentials or custom header values.
 function previewHeaders(headers: Record<string, string>): Record<string, string> {
     const result: Record<string, string> = {}
-    for (const [name, value] of Object.entries(headers ?? {})) {
+    for (const name of Object.keys(pickCustomRequestHeaders(headers))) {
+        result[name] = REDACTED_REQUEST_HEADER
+    }
+    for (const name of Object.keys(headers ?? {})) {
         if (name.toLowerCase() === 'authorization') {
-            result.Authorization = value
+            result.Authorization = REDACTED_REQUEST_HEADER
             break
         }
     }
@@ -279,6 +283,10 @@ export interface VertexGeminiBatchJobOptions {
     requestBody?: string
     /** Headers of the last call submit made. */
     requestHeaders?: Record<string, string>
+    /** Safe custom headers forwarded on Vertex gateway calls only. */
+    headers?: Record<string, string>
+    /** Redirect-safe transport for Vertex gateway calls; GCS keeps fetchImpl. */
+    gatewayFetchImpl?: typeof fetch
 }
 
 export interface VertexGeminiBatchSubmitOptions {
@@ -287,6 +295,10 @@ export interface VertexGeminiBatchSubmitOptions {
     authHeaders: VertexBatchAuthHeaders
     fetchImpl: typeof fetch
     customId: string
+    /** Safe custom headers forwarded on Vertex gateway calls only (never GCS/OAuth). */
+    headers?: Record<string, string>
+    /** Redirect-safe transport for Vertex gateway calls; GCS keeps fetchImpl. */
+    gatewayFetchImpl?: typeof fetch
     onRequestLog?: (entry: BatchRequestLog) => void
     pollMs?: number
     timeoutMs?: number
@@ -421,6 +433,9 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
     private readonly onRequestLog?: (entry: BatchRequestLog) => void
     private readonly submittedAt: number
     private readonly submitRequestBody: string
+    private readonly gatewayHeaders: Record<string, string>
+    private readonly redactedGatewayHeaders: Record<string, string>
+    private readonly gatewayFetchImpl: typeof fetch
     private lastHeaders: Record<string, string>
     private transientSince?: number
     private abortRetried = false
@@ -468,6 +483,26 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
         this.submittedAt = options.submittedAt ?? this.createdAt
         this.submitRequestBody = options.requestBody ?? ''
         this.lastHeaders = options.requestHeaders ?? {}
+        this.gatewayHeaders = pickCustomRequestHeaders(options.headers)
+        this.redactedGatewayHeaders = redactHeaderValues(this.gatewayHeaders)
+        this.gatewayFetchImpl = options.gatewayFetchImpl ?? fetchImpl
+    }
+
+    // Custom headers belong only on Vertex gateway calls (create/poll/cancel),
+    // never on OAuth token exchanges or GCS upload/list/download. Provider
+    // headers win over any custom name, and logs see names without values.
+    private gatewayCallHeaders(base: Record<string, string>): {
+        headers: Record<string, string>
+        logHeaders: Record<string, string>
+    } {
+        return {
+            headers: { ...this.gatewayHeaders, ...base },
+            logHeaders: { ...this.redactedGatewayHeaders, ...base },
+        }
+    }
+
+    private redactGatewayText(text: string): string {
+        return redactHeaderValuesFromText(text, this.gatewayHeaders)
     }
 
     getStatus(): ProviderJobStatus {
@@ -532,9 +567,11 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
             this.cancelRetryReady = false
         }
         try {
-            const headers = { ...(await this.authHeaders()), 'Content-Type': 'application/json' }
-            if (trackHeaders) this.lastHeaders = headers
-            const response = await this.fetchImpl(`${this.statusUrl()}:cancel`, {
+            const { headers, logHeaders } = this.gatewayCallHeaders({
+                ...(await this.authHeaders()), 'Content-Type': 'application/json',
+            })
+            if (trackHeaders) this.lastHeaders = logHeaders
+            const response = await this.gatewayFetchImpl(`${this.statusUrl()}:cancel`, {
                 method: 'POST',
                 headers,
                 body: '{}',
@@ -786,9 +823,9 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
 
                 const poll = await this.callWithTransient(async () => {
                     const url = this.statusUrl()
-                    const headers = await this.authHeaders()
-                    this.lastHeaders = headers
-                    const response = await this.fetchImpl(url, {
+                    const { headers, logHeaders } = this.gatewayCallHeaders(await this.authHeaders())
+                    this.lastHeaders = logHeaders
+                    const response = await this.gatewayFetchImpl(url, {
                         method: 'GET',
                         headers,
                         signal: this.cancelRequested ? undefined : options.signal ?? undefined,
@@ -796,10 +833,11 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
                     if (!response.ok) {
                         this.invalidateRejectedToken(response.status)
                         const body = await nonOkResponseText(response)
-                        this.recordResponse(url, response, body)
+                        const safeBody = this.redactGatewayText(body)
+                        this.recordResponse(url, response, safeBody)
                         return {
                             ok: false,
-                            error: nonOkErrorText(response.status, body),
+                            error: nonOkErrorText(response.status, safeBody),
                             transient: isTransientStatus(response.status),
                         } as const
                     }
@@ -807,7 +845,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
                     // network reset must throw into callWithTransient instead of
                     // becoming an invalid-response failure.
                     const body = await response.text()
-                    this.recordResponse(url, response, body)
+                    this.recordResponse(url, response, this.redactGatewayText(body))
                     let payload: unknown
                     try {
                         payload = JSON.parse(body)
@@ -850,7 +888,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
                     }
                     case 'JOB_STATE_EXPIRED': {
                         this.remoteTerminal = true
-                        const detail = jobErrorMessage(payload.error)
+                        const detail = this.redactGatewayText(jobErrorMessage(payload.error))
                         const message = `Vertex batch expired${detail ? `: ${detail}` : ''}`
                         this.setStatus({ state: 'expired', message }, options.onStatus)
                         return { type: 'fail', result: message }
@@ -937,7 +975,7 @@ export class VertexGeminiBatchJob implements ProviderBatchJob {
         // unless a row-level failure line in the output overrides it.
         const pollResponse = this.finalResponse
         const pollHeaders = this.lastHeaders
-        const fallback = jobErrorMessage(payload.error) || 'Vertex batch job failed'
+        const fallback = this.redactGatewayText(jobErrorMessage(payload.error)) || 'Vertex batch job failed'
         let override: string | undefined
         try {
             // Best effort only: a failed job must not stall 10 minutes on a
@@ -1220,10 +1258,12 @@ export async function submitVertexGeminiBatchJob(
     const target = options.target
     let createBody: Record<string, unknown>
     let batchBody: Record<string, unknown>
+    let customHeaders: Record<string, string>
     try {
         assertVertexBatchCustomId(options.customId)
         batchBody = toVertexBatchRequest(options.body)
         createBody = vertexBatchCreateBody(target, options.customId)
+        customHeaders = pickCustomRequestHeaders(options.headers)
     } catch (e) {
         const error = errorText(e)
         emitBatchRequestLog(options.onRequestLog, {
@@ -1314,25 +1354,29 @@ export async function submitVertexGeminiBatchJob(
     }
 
     let createHeaders: Record<string, string>
+    let createLogHeaders: Record<string, string>
     try {
-        createHeaders = { ...(await options.authHeaders()), 'Content-Type': 'application/json' }
+        const providerHeaders = { ...(await options.authHeaders()), 'Content-Type': 'application/json' }
+        createHeaders = { ...customHeaders, ...providerHeaders }
+        createLogHeaders = { ...redactHeaderValues(customHeaders), ...providerHeaders }
     } catch (e) {
         const error = errorText(e)
         logSubmit({ url: target.endpoint.jobsUrl, headers: {}, success: false, error })
         return { ok: false, error }
     }
+    const gatewayFetch = options.gatewayFetchImpl ?? options.fetchImpl
     let createResponse: Response
     try {
-        createResponse = await options.fetchImpl(target.endpoint.jobsUrl, {
+        createResponse = await gatewayFetch(target.endpoint.jobsUrl, {
             method: 'POST',
             headers: createHeaders,
             body: JSON.stringify(createBody),
         })
     } catch (e) {
-        const error = errorText(e)
+        const error = redactHeaderValuesFromText(errorText(e), customHeaders)
         logSubmit({
             url: target.endpoint.jobsUrl,
-            headers: createHeaders,
+            headers: createLogHeaders,
             success: false,
             error,
             aborted: isAbortError(e),
@@ -1341,17 +1385,18 @@ export async function submitVertexGeminiBatchJob(
     }
     invalidateRejectedToken(options.authHeaders, createResponse.status)
     const createResponseBody = await safeResponseText(createResponse)
+    const safeCreateResponseBody = redactHeaderValuesFromText(createResponseBody, customHeaders)
     const createResponseType = createResponse.headers.get('content-type') ?? undefined
     if (!createResponse.ok) {
-        const error = createResponseBody.trim().length > 0
-            ? createResponseBody
+        const error = safeCreateResponseBody.trim().length > 0
+            ? safeCreateResponseBody
             : `HTTP ${createResponse.status}`
         logSubmit({
             url: target.endpoint.jobsUrl,
-            headers: createHeaders,
+            headers: createLogHeaders,
             success: false,
             status: createResponse.status,
-            body: createResponseBody,
+            body: safeCreateResponseBody,
             type: createResponseType,
             error,
         })
@@ -1368,10 +1413,10 @@ export async function submitVertexGeminiBatchJob(
         const error = 'No valid job name returned from Vertex batch request'
         logSubmit({
             url: target.endpoint.jobsUrl,
-            headers: createHeaders,
+            headers: createLogHeaders,
             success: false,
             status: createResponse.status,
-            body: createResponseBody,
+            body: safeCreateResponseBody,
             type: createResponseType,
             error,
         })
@@ -1379,10 +1424,10 @@ export async function submitVertexGeminiBatchJob(
     }
     logSubmit({
         url: target.endpoint.jobsUrl,
-        headers: createHeaders,
+        headers: createLogHeaders,
         success: true,
         status: createResponse.status,
-        body: createResponseBody,
+        body: safeCreateResponseBody,
         type: createResponseType,
     })
     return {
@@ -1401,7 +1446,9 @@ export async function submitVertexGeminiBatchJob(
                 onRequestLog: options.onRequestLog,
                 submittedAt,
                 requestBody,
-                requestHeaders: createHeaders,
+                requestHeaders: createLogHeaders,
+                headers: customHeaders,
+                gatewayFetchImpl: options.gatewayFetchImpl,
             },
         ),
     }

@@ -74,6 +74,7 @@ interface CapturedCall {
     headers: Record<string, string>
     body?: string
     signal?: AbortSignal | null
+    redirect?: RequestRedirect
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -115,6 +116,7 @@ function captureFetch(handler: (call: CapturedCall, calls: CapturedCall[]) => Re
             headers: (init?.headers as Record<string, string>) ?? {},
             body: typeof init?.body === 'string' ? init.body : undefined,
             signal: init?.signal ?? null,
+            redirect: init?.redirect,
         }
         calls.push(call)
         return handler(call, calls)
@@ -177,6 +179,9 @@ function makeJob(
         timeoutMs?: number
         onRequestLog?: (entry: BatchRequestLog) => void
         authHeaders?: VertexBatchAuthHeaders
+        headers?: Record<string, string>
+        gatewayFetchImpl?: typeof fetch
+        requestHeaders?: Record<string, string>
     } = {},
 ) {
     return new VertexGeminiBatchJob(
@@ -193,7 +198,9 @@ function makeJob(
             onRequestLog: options.onRequestLog,
             submittedAt: 0,
             requestBody: JSON.stringify({ job: vertexBatchCreateBody(TARGET, CUSTOM_ID), input: { uri: gcsUri(BUCKET, INPUT_NAME), request: OK_REQUEST } }),
-            requestHeaders: { Authorization: 'Bearer test' },
+            requestHeaders: options.requestHeaders ?? { Authorization: 'Bearer test' },
+            headers: options.headers,
+            gatewayFetchImpl: options.gatewayFetchImpl,
         },
     )
 }
@@ -1669,7 +1676,7 @@ describe('previewVertexGeminiBatchRequest', () => {
 
         expect(preview.url).toBe(JOBS_URL)
         expect(preview.body).toEqual(vertexBatchCreateBody(TARGET, 'preview'))
-        expect(preview.headers).toEqual({ Authorization: 'Bearer preview-token', 'Content-Type': 'application/json' })
+        expect(preview.headers).toEqual({ Authorization: '[REDACTED]', 'Content-Type': 'application/json' })
         expect(Object.keys(preview.headers).sort()).toEqual(['Authorization', 'Content-Type'])
         expect(preview.input.uri).toBe(`gs://${BUCKET}/risu-batch/spec-test/preview/input.jsonl`)
         expect(preview.input.line.request).toEqual(OK_REQUEST)
@@ -1685,7 +1692,7 @@ describe('previewVertexGeminiBatchRequest', () => {
             body: OK_REQUEST,
         }
         const preview = previewVertexGeminiBatchRequest(prepared, TARGET, 'custom_1')
-        expect(preview.headers).toEqual({ Authorization: 'Bearer lower', 'Content-Type': 'application/json' })
+        expect(preview.headers).toEqual({ Authorization: '[REDACTED]', 'Content-Type': 'application/json' })
         expect(preview.input.uri).toBe(`gs://${BUCKET}/risu-batch/spec-test/custom_1/input.jsonl`)
         expect(() => previewVertexGeminiBatchRequest(prepared, TARGET, '../escape')).toThrow(ModelPresetAdapterError)
     })
@@ -1826,5 +1833,76 @@ describe('rejected tokens and gRPC OK row status', () => {
             throw new Error(`unexpected ${call.url}`)
         })
         expect(await makeJob(fetchImpl).wait()).toEqual({ type: 'fail', result: message })
+    })
+})
+
+describe('custom gateway headers', () => {
+    test('submit sends custom headers on create/cancel only, never to the GCS upload', async () => {
+        const gateway = captureFetch((call) => {
+            if (isCreateCall(call)) return jsonResponse({ name: JOB_NAME })
+            if (isCancelCall(call)) return jsonResponse({})
+            throw new Error(`unexpected gateway ${call.url}`)
+        })
+        const gcs = captureFetch((call) => {
+            if (isUploadCall(call)) return jsonResponse({ ok: true })
+            throw new Error(`unexpected GCS ${call.url}`)
+        })
+        const submitted = await submitVertexGeminiBatchJob({
+            body: BATCH_BODY,
+            target: TARGET,
+            authHeaders: async () => ({ Authorization: 'Bearer token' }),
+            fetchImpl: gcs.fetchImpl,
+            gatewayFetchImpl: gateway.fetchImpl,
+            customId: CUSTOM_ID,
+            headers: { 'X-My-Proxy-Option': 'SUPERSECRET' },
+        })
+        expect('error' in submitted).toBe(false)
+        if ('error' in submitted) return
+        expect(gateway.calls.find(isCreateCall)?.headers).toMatchObject({ 'X-My-Proxy-Option': 'SUPERSECRET' })
+        expect(gcs.calls.find(isUploadCall)?.headers).not.toHaveProperty('X-My-Proxy-Option')
+        expect(JSON.stringify(gcs.calls)).not.toContain('SUPERSECRET')
+        await submitted.job.cancel()
+        expect(gateway.calls.find(isCancelCall)?.headers).toMatchObject({ 'X-My-Proxy-Option': 'SUPERSECRET' })
+    })
+
+    test('poll sends custom headers, redacts echoed values in response/error/log, and keeps logs clean', async () => {
+        const logs: BatchRequestLog[] = []
+        const gateway = captureFetch((call) => {
+            if (isPollCall(call)) return textResponse('provider saw SUPERSECRET', 400)
+            throw new Error(`unexpected gateway ${call.url}`)
+        })
+        const gcs = captureFetch(() => {
+            throw new Error('GCS must not be contacted for a failed poll')
+        })
+        const job = makeJob(gcs.fetchImpl, {
+            headers: { 'X-My-Proxy-Option': 'SUPERSECRET' },
+            gatewayFetchImpl: gateway.fetchImpl,
+            onRequestLog: (entry) => logs.push(entry),
+        })
+        const result = await job.wait()
+        expect(result.type).toBe('fail')
+        if (result.type !== 'fail') return
+        expect(result.result).not.toContain('SUPERSECRET')
+        expect(gateway.calls.find(isPollCall)?.headers).toMatchObject({ 'X-My-Proxy-Option': 'SUPERSECRET' })
+        expect(logs[0].requestHeaders['X-My-Proxy-Option']).toBe('[REDACTED]')
+        expect(logs[0].responseBody).not.toContain('SUPERSECRET')
+        expect(logs[0].errorMessage).not.toContain('SUPERSECRET')
+    })
+
+    test('a successful model answer that contains the header value is not redacted', async () => {
+        const gateway = captureFetch((call) => {
+            if (isPollCall(call)) return jsonResponse(succeededJob())
+            throw new Error(`unexpected gateway ${call.url}`)
+        })
+        const gcs = captureFetch((call) => {
+            if (isListCall(call)) return jsonResponse({ items: [{ name: PREDICTIONS_NAME }] })
+            if (isDownloadCall(call)) return textResponse(OK_LINE)
+            throw new Error(`unexpected GCS ${call.url}`)
+        })
+        const job = makeJob(gcs.fetchImpl, {
+            headers: { 'X-My-Proxy-Option': 'batch' },
+            gatewayFetchImpl: gateway.fetchImpl,
+        })
+        expect(await job.wait()).toEqual({ type: 'success', result: 'batch ok' })
     })
 })

@@ -287,6 +287,9 @@ describe('model-jobs', () => {
         const second = await createJob({ chatId })
         expect(second.status).toBe(409)
         expect(second.json.jobId).toBe(first.json.jobId)
+        expect(second.json.generationId).toBe('gen-1')
+        expect(second.json).not.toHaveProperty('code')
+        expect(second.json).not.toHaveProperty('retryable')
 
         // Different chat is unaffected.
         const other = await createJob({ chatId: 'chat-guard-other' })
@@ -445,6 +448,68 @@ describe('model-jobs', () => {
         const noBody = await createJob({ body: undefined })
         expect(noBody.status).toBe(200)
         await waitForStatus(base, noBody.json.jobId, ['done'])
+    })
+
+    it('rejects stale Vertex Deferred relay requests before any upstream work', async () => {
+        const modelBase = `${upstreamUrl}/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon`
+        const activeBefore = store.listJobs('active').length
+        const variants: Record<string, string>[] = [
+            { 'X-Vertex-AI-LLM-Shared-Request-Type': 'Deferred' },
+            { 'x-vertex-ai-llm-shared-request-type': ' flex, deferred ' },
+            {
+                'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
+                'x-vertex-ai-llm-shared-request-type': ' Deferred, priority ',
+            },
+        ]
+        for (const headers of variants) {
+            for (const kind of ['main', 'aux']) {
+                upstream.lastReq = null
+                const { status, json } = await createJob({
+                    targetUrl: `${modelBase}:generateContent`,
+                    headers,
+                    adapterKind: 'google-gemini',
+                    kind,
+                    generationId: `gen-misroute-${kind}`,
+                })
+                expect(status, `${kind} ${JSON.stringify(headers)}`).toBe(409)
+                expect(json).toMatchObject({ code: 'deferred_misroute', retryable: false })
+                expect(json.error).toContain('batch job endpoint')
+                expect(json).not.toHaveProperty('jobId')
+                expect(json).not.toHaveProperty('generationId')
+                expect(upstream.lastReq).toBeNull()
+            }
+        }
+        for (const suffix of [':streamGenerateContent?alt=sse', '%3AgenerateContent']) {
+            upstream.lastReq = null
+            const { status, json } = await createJob({
+                targetUrl: `${modelBase}${suffix}`,
+                headers: { 'X-Vertex-AI-LLM-Shared-Request-Type': 'deferred' },
+                adapterKind: 'google-gemini',
+            })
+            expect(status, suffix).toBe(409)
+            expect(json.code).toBe('deferred_misroute')
+            expect(upstream.lastReq).toBeNull()
+        }
+        expect(store.listJobs('active').length).toBe(activeBefore)
+    })
+
+    it('leaves non-deferred Vertex generateContent relay requests working', async () => {
+        upstream.chunks = ['data: allowed\n\n']
+        upstream.delayMs = 10
+        upstream.hang = false
+        upstream.lastReq = null
+        const { status, json } = await createJob({
+            targetUrl: `${upstreamUrl}/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon:generateContent`,
+            headers: {
+                'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
+                authorization: `Bearer ${SECRET_KEY}`,
+            },
+            adapterKind: 'google-gemini',
+        })
+        expect(status).toBe(200)
+        expect(json.jobId).toBeTruthy()
+        await waitForStatus(base, json.jobId, ['done'])
+        expect(upstream.lastReq!.headers['x-vertex-ai-llm-shared-request-type']).toBe('flex')
     })
 
     it('GET /api/model-jobs requires an active or unclaimed filter', async () => {

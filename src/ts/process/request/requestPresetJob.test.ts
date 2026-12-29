@@ -63,6 +63,8 @@ vi.mock('./jobFetch', () => ({
     },
     ModelJobBusyError: class extends Error {},
     ModelJobConnectionLostError: class extends Error {},
+    DeferredMisrouteError: class extends Error {},
+    hasDeferredSharedRequestHeader: () => false,
 }))
 // The adapter only has to send one request through the transport it is given
 // and report the text; the wire format is covered by the adapter tests.

@@ -1,6 +1,6 @@
 import { Ollama } from 'ollama/dist/browser.mjs';
 import { language } from "../../../lang";
-import { notifyInfo } from '../../alert';
+import { alertConfirm, notifyInfo } from 'src/ts/alert';
 import { globalFetch, fetchNative } from "../../globalApi.svelte";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
@@ -44,11 +44,15 @@ import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
 import { interceptPresetBody, withPresetInterceptors } from "./bodyInterceptors";
 import { bodyIntercepterStore } from "../../stores.svelte";
-import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
+import {
+    makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError, DeferredMisrouteError,
+    hasDeferredSharedRequestHeader,
+} from "./jobFetch";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision, presetAnthropicCacheTtl } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
 import { convertInterfaceToSchema, extractJSON } from '../templates/jsonSchema';
+import { additionalParamsBodyOverrides, pickCustomRequestHeaders, redactHeaderValues } from 'src/ts/preset/adapter/buildRequest';
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
@@ -67,13 +71,75 @@ import {
 import { ServerBatchJob, createServerBatchJob, type ServerBatchSubmitLog } from './serverBatchJob';
 import { chatGenKey, markBatchWait } from 'src/ts/process/generationState';
 import { BATCH_STATUS_ABANDON_GRACE_MS, wrapBatchStatusJob } from './batchStatusJob';
-import { createPresetBatchToolLoopJob } from './presetBatchToolLoop';
+import { combineSignals, createPresetBatchToolLoopJob } from './presetBatchToolLoop';
 import { asyncRequestStatusText, deferredPartialWarning } from './requestStatusText';
 import { ANTHROPIC_BATCH_SERVICE_TIER, isAnthropicBatchProvider } from 'src/ts/preset/registry/anthropicBatchTier';
 import {
     isVertexBatchHeaderValue, isVertexGeminiBatchProvider, presetMaySelectVertexBatch, presetSelectsVertexDeferred, readVertexBatchOutputUri,
 } from 'src/ts/preset/registry/vertexBatchTier';
-import { deferredInspectableBody, deferredToolDefinitions, deferredToolResultBody, parseDeferredToolAction, toDeferredAdapterMessage, toVertexDeferredRequest, VERTEX_DEFERRED_TIMEOUT_MS, VERTEX_GEMINI_DEFERRED } from './vertexGeminiDeferred';
+import {
+    deferredInspectableBody, deferredToolDefinitions, deferredToolResultBody, filterAdditionalBodyOverrides,
+    parseDeferredToolAction, toDeferredAdapterMessage, toVertexDeferredRequest,
+    VERTEX_DEFERRED_TIMEOUT_MS, VERTEX_GEMINI_DEFERRED,
+} from './vertexGeminiDeferred';
+
+const VERTEX_CUSTOM_BASE_STORAGE_KEY = 'risu.vertexCustomBases.v1'
+const OFFICIAL_VERTEX_HOST = /^(?:aiplatform|[a-z0-9-]+-aiplatform)\.googleapis\.com$/
+
+function canonicalVertexBase(base: string): string {
+    try {
+        const url = new URL(base)
+        return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`
+    } catch {
+        return base
+    }
+}
+
+function isOfficialVertexBase(base: string): boolean {
+    try {
+        const url = new URL(base)
+        return url.protocol === 'https:' && url.port === '' && OFFICIAL_VERTEX_HOST.test(url.hostname)
+            && (url.pathname === '/v1' || url.pathname === '/v1beta1') && url.search === '' && url.hash === ''
+    } catch {
+        return false
+    }
+}
+
+function readConfirmedVertexBases(): string[] {
+    try {
+        const raw = globalThis.localStorage?.getItem(VERTEX_CUSTOM_BASE_STORAGE_KEY)
+        if (!raw) return []
+        const parsed: unknown = JSON.parse(raw)
+        return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : []
+    } catch {
+        return []
+    }
+}
+
+function rememberConfirmedVertexBase(base: string): void {
+    try {
+        const known = readConfirmedVertexBases()
+        if (!known.includes(base)) known.push(base)
+        globalThis.localStorage?.setItem(VERTEX_CUSTOM_BASE_STORAGE_KEY, JSON.stringify(known))
+    } catch {
+        // A disabled/private localStorage just means the user confirms again.
+    }
+}
+
+/**
+ * A custom HTTPS base receives the Google service-account credential and the
+ * whole request. Confirm it once per canonical base on this device (never via
+ * the imported preset); official Vertex bases need no prompt. Previews never
+ * call this.
+ */
+export async function confirmCustomVertexEndpoint(base: string): Promise<boolean> {
+    const canonical = canonicalVertexBase(base)
+    if (isOfficialVertexBase(canonical)) return true
+    if (readConfirmedVertexBases().includes(canonical)) return true
+    if (!await alertConfirm(language.customVertexEndpointConfirm.replace('{url}', canonical))) return false
+    rememberConfirmedVertexBase(canonical)
+    return true
+}
 
 export type ToolCall = {
     name: string;
@@ -673,6 +739,56 @@ function makeProxiedFetch(chatId?: string, onRoute?: (route: RequestLogRoute) =>
     }) as typeof fetch
 }
 
+// Defense in depth for the deployed misroute report: if the final prepared
+// provider headers select Deferred but the routing detector did not, refuse the
+// ordinary online request before any network call. This wrapper is only used
+// on the non-Deferred path; the Deferred path never enters it.
+function withDeferredMisrouteGuard(fetchImpl: typeof fetch): typeof fetch {
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (hasDeferredSharedRequestHeader(init?.headers)) throw new DeferredMisrouteError()
+        return fetchImpl(input, init)
+    }) as typeof fetch
+}
+
+function isDeferredMisrouteFailure(err: unknown): boolean {
+    let current: unknown = err
+    for (let depth = 0; depth < 5 && current; depth++) {
+        if (current instanceof DeferredMisrouteError) return true
+        current = current instanceof Error ? (current as { cause?: unknown }).cause : undefined
+    }
+    return false
+}
+
+// Custom Vertex gateways and user extras must not be replayed: /proxy2 and
+// fetchNative auto-follow redirects, which could re-send the service-account
+// Authorization header to another origin. These calls use the native fetch with
+// redirect:error and never fall back to the proxy; GCS and OAuth keep their own
+// existing transports. A bounded per-call timeout preserves the normal signal.
+function makeSafeVertexGatewayFetch(): typeof fetch {
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const timeoutMs = (getDatabase().localNetworkTimeoutSec ?? 600) * 1000
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(new Error('Vertex gateway timeout')), timeoutMs)
+        const combined = combineSignals(init?.signal ?? undefined, controller.signal)
+        try {
+            return await fetch(input, { ...init, redirect: 'error', signal: combined.signal })
+        } catch (err) {
+            if (init?.signal?.aborted || controller.signal.aborted) throw err
+            if (err instanceof TypeError) {
+                throw new Error(
+                    'Vertex batch request to a custom gateway failed (network or CORS). '
+                    + 'Enable Server-Side Requests or use a CORS-enabled HTTPS endpoint.',
+                    { cause: err },
+                )
+            }
+            throw err
+        } finally {
+            clearTimeout(timer)
+            combined.cleanup()
+        }
+    }) as typeof fetch
+}
+
 // Pull out adapter-error detail for logging without leaking the credential.
 function describeModelPresetError(err: unknown): Record<string, unknown> {
     if (err && typeof err === 'object') {
@@ -1034,6 +1150,7 @@ async function submitVertexBatchOnServer(args: {
     prepared: GeminiPreparedRequest
     target: VertexGeminiBatchTarget
     credential: AdapterCredential | undefined
+    headers?: Record<string, string>
     chatId: string
     generationId: string
     wireModel: string
@@ -1047,6 +1164,7 @@ async function submitVertexBatchOnServer(args: {
     const customId = uuidv4()
     const preview = previewVertexGeminiBatchRequest(args.prepared, args.target, customId)
     const requestBody = JSON.stringify({ job: preview.body, input: preview.input })
+    const gatewayHeaders = args.headers ?? pickCustomRequestHeaders(args.prepared.headers)
     const result = await createServerBatchJob({
         provider: 'vertex-gemini',
         chatId: args.chatId,
@@ -1067,6 +1185,7 @@ async function submitVertexBatchOnServer(args: {
         jobsUrl: args.target.endpoint.jobsUrl,
         modelPath: args.target.modelPath,
         output: args.target.output,
+        headers: Object.keys(gatewayHeaders).length ? gatewayHeaders : undefined,
         body: args.prepared.body,
         serviceAccountJson: args.credential.apiKey,
     })
@@ -1124,7 +1243,7 @@ async function submitVertexDeferredOnServer(args: {
         extractJson: args.jobKind === 'main' ? args.extractJson : undefined,
         toolUse: args.parseToolAction ? true : undefined,
         previousJobId: args.previousJobId,
-        headers: request.userProject ? { 'x-goog-user-project': request.userProject } : undefined,
+        headers: Object.keys(request.customHeaders).length ? request.customHeaders : undefined,
         model: args.model,
         modelLabel: args.preset.name,
         inputTokens: arg.generationInfo?.inputTokens,
@@ -1134,7 +1253,11 @@ async function submitVertexDeferredOnServer(args: {
         isContinue: args.jobKind === 'main' && arg.continue === true,
         timeoutMs: VERTEX_DEFERRED_TIMEOUT_MS,
     })
-    const context = { url: request.url, headers: request.headers, body: JSON.stringify(deferredInspectableBody(request.body)) }
+    const context = {
+        url: request.url,
+        headers: { ...request.headers, ...redactHeaderValues(request.customHeaders) },
+        body: JSON.stringify(deferredInspectableBody(request.body)),
+    }
     const outcome: Exclude<PresetBatchSubmitOutcome, { unavailable: true }> = result.kind === 'created'
         ? {
             ok: true, submit: result.submit,
@@ -1287,6 +1410,9 @@ async function createVertexPresetBatchJob(
     onServerBatchUsed?: () => void,
 ): Promise<requestDataResponse | null> {
     const hasTools = !!options.tools && options.tools.length > 0
+    const gatewayHeaders = pickCustomRequestHeaders(prepared.headers)
+    const customGateway = Object.keys(gatewayHeaders).length > 0 || !isOfficialVertexBase(target.endpoint.apiRoot)
+    const gatewayFetchImpl = customGateway ? makeSafeVertexGatewayFetch() : fetchImpl
     return createPresetBatchJobResponse({
         preset,
         wireModel,
@@ -1300,6 +1426,7 @@ async function createVertexPresetBatchJob(
                     prepared,
                     target,
                     credential,
+                    headers: gatewayHeaders,
                     chatId,
                     generationId: status?.genId ?? arg.chatId ?? '',
                     wireModel,
@@ -1319,6 +1446,8 @@ async function createVertexPresetBatchJob(
                 target,
                 authHeaders,
                 fetchImpl,
+                gatewayFetchImpl,
+                headers: gatewayHeaders,
                 // Like Anthropic: do not abort creation with the UI signal, or a
                 // canceled submit could accept a job whose id we never learned.
                 customId: uuidv4(),
@@ -1349,6 +1478,8 @@ async function createVertexPresetBatchJob(
                     target,
                     authHeaders,
                     fetchImpl,
+                    gatewayFetchImpl,
+                    headers: pickCustomRequestHeaders(nextPrepared.headers),
                     customId: uuidv4(),
                     onRequestLog,
                 }),
@@ -1480,7 +1611,8 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // scope: it rides proxiedFetch directly, and admitting it would let a
     // cachedContents call land where the chat request's usage belongs.
     if (useServerJob) logScope.setRoute('job')
-    const fetchImpl = withPresetInterceptors(logScope.wrap(transportFetch), preset.profileSnapshot, bodyIntercepterStore)
+    const baseFetchImpl = withPresetInterceptors(logScope.wrap(transportFetch), preset.profileSnapshot, bodyIntercepterStore)
+    const fetchImpl = deferred ? baseFetchImpl : withDeferredMisrouteGuard(baseFetchImpl)
 
     // Vision gate: send attached images when the adapter implements image wire AND
     // either the profile declares the 'vision' capability OR the user opted in via
@@ -1613,8 +1745,15 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 prepared.body.generationConfig = { ...generation, responseJsonSchema: schema }
             }
             const definitions = tools?.length ? deferredToolDefinitions(tools) : undefined
-            const convert = (value: GeminiPreparedRequest) => {
-                const request = toVertexDeferredRequest(value, { omitSampling: preset.deferredOmitUnsupportedSampling })
+            const additionalBodyOverrides = additionalParamsBodyOverrides(preset.additionalParamsText)
+            const convert = (
+                value: GeminiPreparedRequest,
+                overrides = additionalBodyOverrides,
+            ) => {
+                const request = toVertexDeferredRequest(value, {
+                    omitSampling: preset.deferredOmitUnsupportedSampling,
+                    additionalBodyOverrides: overrides,
+                })
                 // Only explicitly authorized tools from the caller may reach
                 // the provider. Custom body or hook-provided tools were rejected
                 // by the converter, never merged into this declaration list.
@@ -1630,18 +1769,22 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 const warnings = warningsFor(request)
                 const { url, method, headers, body } = request
                 return { type: 'success', result: JSON.stringify({ url, method,
-                    headers: request.userProject ? { ...headers, 'x-goog-user-project': request.userProject } : headers,
+                    headers: { ...headers, ...redactHeaderValues(request.customHeaders) },
                     body: deferredInspectableBody(body), ...(warnings.length && { warnings }),
                 }), model: prepared.modelId, modelLabel: preset.name }
             }
             // Apply the same GenerateContent body hooks as the other Gemini
             // routes, once, then validate/convert the intercepted body.
-            const request = convert(await interceptPresetBatchBody(prepared, preset, abortSignal))
+            const intercepted = await interceptPresetBatchBody(prepared, preset, abortSignal)
+            const request = convert(intercepted, filterAdditionalBodyOverrides(
+                prepared.body, intercepted.body, additionalBodyOverrides,
+            ))
             const extractJson = request.body.response_format
                 ? (arg.extractJson ?? (db.jsonSchemaEnabled ? db.extractJson : undefined)) || undefined : undefined
             if (extractJson && (!extractJson.trim() || extractJson.length > 1024 || /[\x00-\x1f\x7f]/.test(extractJson))) {
                 return fail('Gemini Deferred: invalid extractJson selector')
             }
+            if (!await confirmCustomVertexEndpoint(request.baseUrl)) return fail(language.customVertexEndpointDeclined)
             const warnings = warningsFor(request)
             if (warnings.length) notifyInfo(warnings.join(' '))
             // Main chat tool chains keep the real chat id and the SAME real
@@ -1856,6 +1999,15 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     prepared.modelId,
                     readVertexBatchOutputUri(preset),
                 )
+                if (!await confirmCustomVertexEndpoint(target.endpoint.apiRoot)) {
+                    return {
+                        type: 'fail',
+                        result: language.customVertexEndpointDeclined,
+                        model: wireModel,
+                        modelLabel: preset.name,
+                        noRetry: true,
+                    }
+                }
                 const batchLogger = createBatchRequestLogger({
                     source: logSource,
                     genId,
@@ -2020,7 +2172,8 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             // chat): a re-send would only hit the per-chat guard again, so
             // spending the retry budget here just replaces the real failure
             // text with "busy" (issue #87).
-            noRetry: err instanceof ModelJobBusyError || err instanceof ModelJobConnectionLostError,
+            noRetry: err instanceof ModelJobBusyError || err instanceof ModelJobConnectionLostError
+                || isDeferredMisrouteFailure(err),
         }
     }
 }

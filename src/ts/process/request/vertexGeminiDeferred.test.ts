@@ -1,36 +1,63 @@
 import { describe, expect, test } from 'vitest'
 import {
-    deferredInspectableBody, deferredToolDefinitions, parseDeferredToolAction, parseVertexDeferredResponse,
-    toVertexDeferredRequest,
+    deferredInspectableBody, deferredToolDefinitions, filterAdditionalBodyOverrides, parseDeferredToolAction,
+    parseVertexDeferredResponse, toVertexDeferredRequest,
 } from './vertexGeminiDeferred'
 import type { GeminiPreparedRequest } from 'src/ts/preset/adapter/googleGemini'
 
-const prepared = (body: Record<string, unknown> = {}, apiRoot = 'https://aiplatform.googleapis.com/v1', headers = {}): GeminiPreparedRequest => ({
-    method: 'POST', modelId: 'gemini-4-argon', cacheBoundary: null,
-    url: `${apiRoot}/projects/demo-proj/locations/global/publishers/google/models/gemini-4-argon:generateContent`,
+const prepared = (
+    body: Record<string, unknown> = {},
+    apiRoot = 'https://aiplatform.googleapis.com/v1',
+    headers = {},
+    modelId = 'gemini-4-argon',
+): GeminiPreparedRequest => ({
+    method: 'POST', modelId, cacheBoundary: null,
+    url: `${apiRoot}/projects/demo-proj/locations/global/publishers/google/models/${modelId}:generateContent`,
     headers: { 'x-vertex-ai-llm-shared-request-type': 'deferred', ...headers },
     body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], ...body },
 })
 
 describe('Gemini Deferred wire format', () => {
-    test('omits explicit empty settings but rejects meaningful unsupported settings by name', () => {
-        const input = prepared({ safetySettings: [], tools: [], cachedContent: '', toolConfig: {}, generationConfig: { thinkingConfig: {}, stopSequences: [], candidateCount: 1 } })
+    test('omits empty legacy defaults but forwards meaningful extra settings intact', () => {
+        const input = prepared({ safetySettings: [], tools: [], cachedContent: '', toolConfig: {}, generationConfig: { thinkingConfig: {}, stopSequences: [] } })
         expect(toVertexDeferredRequest(input).body).toEqual(toVertexDeferredRequest(prepared()).body)
         expect(input.body).toHaveProperty('safetySettings', [])
         expect(toVertexDeferredRequest(prepared({ safetySettings: null, generationConfig: null })).body).not.toHaveProperty('generation_config')
-        for (const [key, setting] of Object.entries({ safetySettings: [{ threshold: 'secret' }], tools: [{}], cachedContent: 'private-id', labels: {} })) {
-            expect(() => toVertexDeferredRequest(prepared({ [key]: setting }), { omitSampling: true })).toThrow(`unsupported request option ${key}`)
+        const settings = {
+            safetySettings: [{ category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' }],
+            cachedContent: 'cachedContents/private-id',
+            labels: { env: 'test' },
+            experimental: { nested: { custom: true } },
+            customFlag: 'yes',
         }
+        expect(toVertexDeferredRequest(prepared(settings)).body).toMatchObject(settings)
+        expect(() => toVertexDeferredRequest(prepared({ tools: [{}] }))).toThrow('tools are controlled')
+        expect(() => toVertexDeferredRequest(prepared({ toolConfig: { functionCallingConfig: { mode: 'ANY' } } })))
+            .toThrow('toolConfig is not supported')
     })
 
-    test('only omits allowlisted incompatible sampling with opt-in and names every omission', () => {
+    test('keeps sampling by default and omits only unsupported sampling with opt-in', () => {
         const wire = prepared({ generationConfig: { topK: 32, frequencyPenalty: 0.5, topP: 0.9, maxOutputTokens: 20 } })
-        expect(() => toVertexDeferredRequest(wire)).toThrow('generationConfig.topK')
+        expect(toVertexDeferredRequest(wire).body.generation_config).toEqual({
+            top_k: 32, frequency_penalty: 0.5, top_p: 0.9, max_output_tokens: 20,
+        })
         const converted = toVertexDeferredRequest(wire, { omitSampling: true })
         expect(converted.omitted).toEqual(['generationConfig.topK', 'generationConfig.frequencyPenalty', 'generationConfig.topP'])
         expect(converted.body.generation_config).toEqual({ max_output_tokens: 20 })
-        expect(() => toVertexDeferredRequest(prepared({ generationConfig: { custom: 'secret-value' } }), { omitSampling: true }))
-            .toThrow(/^Gemini Deferred: unsupported generation option generationConfig\.custom$/)
+        // topK/penalties stay unsupported even on a sampling-capable model.
+        const lite = prepared(
+            { generationConfig: { topK: 32, temperature: 0.5 } },
+            'https://aiplatform.googleapis.com/v1', {}, 'gemini-3.1-flash-lite',
+        )
+        expect(toVertexDeferredRequest(lite, { omitSampling: true })).toMatchObject({
+            omitted: ['generationConfig.topK'], body: { generation_config: { temperature: 0.5 } },
+        })
+        // Unknown settings and known mappings are preserved.
+        expect(toVertexDeferredRequest(prepared({
+            generationConfig: { custom: { flag: true }, candidateCount: 2 },
+        })).body.generation_config).toEqual({
+            custom: { flag: true }, candidate_count: 2,
+        })
     })
 
     test('maps JSON-only output and explicit JSON array schemas, without recasing property names', () => {
@@ -98,6 +125,25 @@ describe('Gemini Deferred wire format', () => {
         }), schemas, new Set())).toThrow('invalid or repeated tool action steps[0].id')
     })
 
+    test('filters replayed additionalParams overrides against a later body-hook change', () => {
+        const pre = {
+            generationConfig: { maxOutputTokens: 300, extra: { flag: true } },
+            generation_config: { max_output_tokens: 100, extra: { base: 'keep' } },
+        }
+        const post = {
+            generationConfig: { maxOutputTokens: 500, extra: { flag: true, plugin: 'keep' } },
+            generation_config: { max_output_tokens: 100, extra: { base: 'keep' } },
+        }
+        const filtered = filterAdditionalBodyOverrides(pre, post, {
+            body: { generationConfig: { maxOutputTokens: 300, extra: { flag: true } } },
+            deleted: [],
+        })
+        expect(filtered).toEqual({
+            body: { generationConfig: { maxOutputTokens: 500, extra: { flag: true, plugin: 'keep' } } },
+            deleted: [],
+        })
+    })
+
     test('converts inline media; failures and inspectable bodies never expose raw data', () => {
         const parts = ['image/png', 'audio/mpeg', 'video/mp4', 'application/pdf'].map((mimeType) => ({ inlineData: { mimeType, data: 'cHJpdmF0ZQ==' } }))
         const converted = toVertexDeferredRequest(prepared({ contents: [{ role: 'user', parts }] }))
@@ -109,13 +155,52 @@ describe('Gemini Deferred wire format', () => {
             .toThrow(/^Gemini Deferred: invalid base64 in contents\[0\]\.parts\[0\]\.inlineData\.data$/)
     })
 
-    test('preserves a trusted-proxy path and permits only a validated quota header', () => {
+    test('preserves custom proxy paths and safe custom headers, rejecting protected names', () => {
         const proxy = 'https://proxy.example.com/gateway/v1'
-        expect(toVertexDeferredRequest(prepared({}, proxy, { 'X-Goog-User-Project': 'quota-proj' })))
-            .toMatchObject({ url: `${proxy}/projects/demo-proj/locations/global/interactions`, userProject: 'quota-proj' })
+        expect(toVertexDeferredRequest(prepared({}, proxy, {
+            'X-Goog-User-Project': 'quota-proj', 'X-My-Proxy-Option': 'test',
+        }))).toMatchObject({
+            url: `${proxy}/projects/demo-proj/locations/global/interactions`,
+            userProject: 'quota-proj',
+            baseUrl: proxy,
+            customHeaders: { 'x-goog-user-project': 'quota-proj', 'X-My-Proxy-Option': 'test' },
+        })
         expect(() => toVertexDeferredRequest(prepared({}, proxy, { Authorization: 'secret' }))).toThrow(/^Gemini Deferred: unsupported or conflicting header Authorization$/)
         expect(() => toVertexDeferredRequest(prepared({}, proxy, { 'x-goog-user-project': 'not/a/project' }))).toThrow(/^Gemini Deferred: invalid header x-goog-user-project$/)
+        expect(() => toVertexDeferredRequest(prepared({}, proxy, { ['__proto__']: 'secret' }))).toThrow(/unsupported or conflicting header/)
+        expect(() => toVertexDeferredRequest(prepared({}, proxy, { 'X-Bad': 'line\nbreak' }))).toThrow(/invalid header X-Bad/)
+        expect(() => toVertexDeferredRequest(prepared({}, proxy, { Cookie: 'secret' }))).toThrow(/unsupported or conflicting header Cookie/)
         expect(() => toVertexDeferredRequest(prepared({}, 'https://proxy.example.com:443/v1'))).toThrow('a Vertex AI global endpoint is required')
+    })
+
+    test('accepts native generation_config/response_format and applies later additionalParams overrides', () => {
+        const native = toVertexDeferredRequest(prepared({
+            generation_config: { top_k: 7, custom_native: { a: 1 } },
+            generationConfig: { maxOutputTokens: 20, temperature: 0.4 },
+            response_format: {
+                type: 'text', mime_type: 'application/json', schema: {
+                    type: 'object', properties: { constructor: { type: 'string' }, prototype: { type: 'string' } },
+                },
+                custom_wrapper: true,
+            },
+        }))
+        expect(native.body.generation_config).toEqual({
+            max_output_tokens: 20, temperature: 0.4, top_k: 7, custom_native: { a: 1 },
+        })
+        expect(native.body.response_format).toMatchObject({
+            custom_wrapper: true,
+            schema: { type: 'object', properties: { constructor: { type: 'string' }, prototype: { type: 'string' } } },
+        })
+        const overridden = toVertexDeferredRequest(prepared({
+            generation_config: { max_output_tokens: 200 },
+            generationConfig: { maxOutputTokens: 300 },
+        }), { additionalBodyOverrides: { body: { generationConfig: { maxOutputTokens: 400 } }, deleted: [] } })
+        expect(overridden.body.generation_config).toEqual({ max_output_tokens: 400 })
+        const deleted = toVertexDeferredRequest(prepared({
+            generation_config: { max_output_tokens: 200 },
+            generationConfig: { maxOutputTokens: 300 },
+        }), { additionalBodyOverrides: { body: {}, deleted: ['generationConfig.maxOutputTokens'] } })
+        expect(deleted.body).not.toHaveProperty('generation_config')
     })
 
     test.each(['', 'gemini-2.5-flash', 'publishers/google/models/gemini-4-argon'])('rejects missing or unsupported effective model ID %j', (modelId) => {

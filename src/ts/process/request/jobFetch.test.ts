@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError, type JobFetchOptions } from './jobFetch'
+import {
+    DeferredMisrouteError, makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError, type JobFetchOptions,
+} from './jobFetch'
 
 vi.mock('src/ts/globalApi.svelte', () => ({
     forageStorage: { createAuth: async () => 'test-auth' },
@@ -387,6 +389,33 @@ describe('makeJobFetch', () => {
         setupServer({ create: { status: 409, body: { error: 'busy', jobId: 'job-1' } } })
         await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
             .rejects.toThrow(ModelJobBusyError)
+    })
+
+    test('outgoing Deferred headers fail closed before job creation and never fall back', async () => {
+        const { calls } = setupServer({})
+        const opts = makeOpts()
+        await expect(makeJobFetch(opts)('https://provider.example/v1/chat', {
+            method: 'POST', body: '{}',
+            headers: { 'x-vertex-ai-llm-shared-request-type': 'flex, Deferred' },
+        })).rejects.toThrow(DeferredMisrouteError)
+        expect(calls).toHaveLength(0)
+        expect(opts.fallbackFetch).not.toHaveBeenCalled()
+    })
+
+    test('a server deferred_misroute 409 surfaces a specific error and never falls back', async () => {
+        setupServer({
+            create: {
+                status: 409,
+                body: {
+                    error: 'A Deferred request reached the online endpoint; refresh/update Risu and retry.',
+                    code: 'deferred_misroute', retryable: false,
+                },
+            },
+        })
+        const opts = makeOpts()
+        await expect(makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
+            .rejects.toThrow(DeferredMisrouteError)
+        expect(opts.fallbackFetch).not.toHaveBeenCalled()
     })
 
     test('creation 409 for this generation\'s own job reattaches to it instead of failing (issue #87)', async () => {

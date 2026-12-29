@@ -1,5 +1,6 @@
 import { forageStorage } from 'src/ts/globalApi.svelte'
 import { language } from 'src/lang'
+import { ModelPresetAdapterError } from 'src/ts/preset/adapter/error'
 
 // Server-side model-preset requests — job-based fetchImpl (Stage 3 of
 // .agent/notes/model-preset-server-side-requests.md).
@@ -40,6 +41,45 @@ export class ModelJobConnectionLostError extends Error {
         super(language.errors.modelJobConnectionLost)
         this.name = 'ModelJobConnectionLostError'
     }
+}
+
+/** The outgoing provider request carried a Deferred header but was about to be
+ *  sent to the ordinary online endpoint. Fail closed before any provider call. */
+export class DeferredMisrouteError extends ModelPresetAdapterError {
+    constructor() {
+        super('invalid-request', language.deferredMisrouteError, {
+            retryable: false, fallbackEligible: false,
+        })
+        this.name = 'DeferredMisrouteError'
+    }
+}
+
+function headerEntries(headers: unknown): [string, string][] {
+    if (!headers) return []
+    if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+        return [...headers.entries()].map(([name, value]) => [name, value])
+    }
+    if (Array.isArray(headers)) return headers.map(([name, value]) => [String(name), String(value)])
+    if (typeof headers === 'object') {
+        return Object.entries(headers as Record<string, unknown>).map(([name, value]) => [name, String(value)])
+    }
+    return []
+}
+
+/** True when the final outgoing headers select the Deferred shared tier. */
+export function hasDeferredSharedRequestHeader(headers: unknown): boolean {
+    return headerEntries(headers).some(([name, value]) =>
+        name.toLowerCase() === 'x-vertex-ai-llm-shared-request-type'
+        && value.split(',').some((part) => part.trim().toLowerCase() === 'deferred'))
+}
+
+function isDeferredMisrouteResponse(body: unknown): boolean {
+    if (!body || typeof body !== 'object') return false
+    const record = body as Record<string, unknown>
+    if (record.code === 'deferred_misroute' || record.deferredMisroute === true) return true
+    const message = typeof record.error === 'string' ? record.error
+        : typeof record.message === 'string' ? record.message : ''
+    return /deferred/i.test(message) && /(misrout|online|generateContent|refresh|update)/i.test(message)
 }
 
 export interface JobFetchOptions {
@@ -115,6 +155,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         if (signal?.aborted) {
             throw new DOMException('The operation was aborted.', 'AbortError')
         }
+        if (hasDeferredSharedRequestHeader(init?.headers)) throw new DeferredMisrouteError()
 
         // 1. Create the job. Infra failures fall back to the direct path;
         //    409 (chat already generating) must surface, never fall back.
@@ -164,12 +205,18 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             // generation is a genuine conflict and must surface (issue #87).
             let busy: { jobId?: string, generationId?: string } = {}
             try { busy = await created.json() } catch { /* body optional */ }
+            if (isDeferredMisrouteResponse(busy)) throw new DeferredMisrouteError()
             if (!busy.jobId || busy.generationId !== opts.generationId) {
                 throw new ModelJobBusyError()
             }
             console.warn('[ModelJob] chat busy with this generation\'s own job, reattaching', busy.jobId)
             jobId = busy.jobId
         } else if (!created.ok) {
+            try {
+                if (isDeferredMisrouteResponse(await created.clone().json())) throw new DeferredMisrouteError()
+            } catch (err) {
+                if (err instanceof DeferredMisrouteError) throw err
+            }
             console.warn('[ModelJob] job creation rejected (', created.status, '), falling back to direct request path')
             return opts.fallbackFetch(input, init)
         } else {

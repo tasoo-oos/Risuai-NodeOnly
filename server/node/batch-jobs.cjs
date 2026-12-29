@@ -32,6 +32,20 @@ const DEFAULT_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const GOOGLE_TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const JOB_NAME_RE = /^projects\/([A-Za-z0-9._-]+)\/locations\/([A-Za-z0-9._-]+)\/batchPredictionJobs\/([A-Za-z0-9._-]+)$/;
 const PREDICTIONS_FILE_RE = /^predictions.*\.jsonl$/;
+const QUOTA_PROJECT_RE = /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{1,20})$/;
+const USER_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const MAX_USER_HEADERS = 64;
+const MAX_USER_HEADER_NAME = 128;
+const MAX_USER_HEADER_VALUE = 8192;
+const MAX_USER_HEADER_BYTES = 32 * 1024;
+const USER_HEADER_DENY = new Set([
+    'authorization', 'proxy-authorization', 'x-goog-api-key', 'x-api-key', 'api-key',
+    'cookie', 'set-cookie', 'host', 'connection', 'keep-alive', 'te', 'trailer',
+    'transfer-encoding', 'upgrade', 'content-length', 'content-type',
+    'x-vertex-ai-llm-shared-request-type', 'x-vertex-ai-llm-request-type', 'x-goog-request-params',
+    '__proto__', 'constructor', 'prototype',
+]);
+const USER_HEADER_DENY_PREFIXES = ['proxy-', 'risu-'];
 // The batch id is interpolated into every later poll/results/cancel URL, all
 // sent with the x-api-key. encodeURIComponent leaves '.' and '..' intact, and
 // fetch() would resolve those as dot segments, so only an opaque id token is
@@ -53,6 +67,43 @@ class BatchRequestError extends Error {
 
 function isRecord(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Ordinary caller-supplied gateway headers. Values are private and must live
+// only in the job credential until terminal; never put them in batch_meta,
+// request logs or error messages. Authentication and transport headers are
+// owned by the adapters, so caller-supplied copies are rejected.
+function normalizeUserHeaders(input) {
+    if (input === undefined) return {};
+    if (!isRecord(input)) throw new Error('headers must be an object of string values');
+    const entries = Object.entries(input);
+    if (entries.length > MAX_USER_HEADERS) throw new Error('headers exceed the supported count');
+    const normalized = {};
+    let total = 0;
+    for (const [name, value] of entries) {
+        if (typeof value !== 'string') throw new Error('headers must be an object of string values');
+        if (name.length === 0 || name.length > MAX_USER_HEADER_NAME || !USER_HEADER_NAME_RE.test(name)) {
+            throw new Error('headers contain an invalid header name');
+        }
+        const lower = name.toLowerCase();
+        if (USER_HEADER_DENY.has(lower) || USER_HEADER_DENY_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+            throw new Error('headers contain an unsupported header');
+        }
+        if (value.length > MAX_USER_HEADER_VALUE || /[^\x20-\x7e]/.test(value)) {
+            throw new Error('headers contain an invalid header value');
+        }
+        if (Object.prototype.hasOwnProperty.call(normalized, lower)) {
+            throw new Error('headers contain a duplicate header');
+        }
+        total += name.length + value.length;
+        if (total > MAX_USER_HEADER_BYTES) throw new Error('headers exceed the supported size');
+        normalized[lower] = value;
+    }
+    if (Object.prototype.hasOwnProperty.call(normalized, 'x-goog-user-project')
+        && !QUOTA_PROJECT_RE.test(normalized['x-goog-user-project'])) {
+        throw new Error('invalid headers.x-goog-user-project');
+    }
+    return normalized;
 }
 
 function errorText(error) {
@@ -455,6 +506,43 @@ function createVertexBatchAdapter(config) {
     const apiRoot = String(config.apiRoot).replace(/\/+$/, '');
     const jobsUrl = config.jobsUrl;
     const output = config.output;
+    // Validated caller headers for the configured Vertex gateway only; never
+    // attached to OAuth or GCS storage requests.
+    const customHeaders = isRecord(config.headers) ? config.headers : {};
+    // A gateway can echo request headers in a response. Keep raw response
+    // bodies for parsing, but strip the caller's header values from every
+    // persisted log and error surface.
+    const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const headerSecrets = [...new Set(Object.values(customHeaders)
+        .filter((value) => typeof value === 'string' && value.length > 0))]
+        .sort((a, b) => b.length - a.length);
+    // normalizeUserHeaders bounds this set (64 headers / 32 KiB total). One
+    // alternation pass avoids rescanning replacement markers and exponential
+    // growth when short values are prefixes of [REDACTED].
+    const redactionPattern = headerSecrets.length > 0
+        ? new RegExp(headerSecrets.map(escapeRegExp).join('|'), 'g')
+        : null;
+    const redactSecrets = (text) => {
+        if (typeof text !== 'string' || text.length === 0 || redactionPattern === null) return text;
+        return text.replace(redactionPattern, '[REDACTED]');
+    };
+    const redactLog = (log) => log && typeof log.responseBody === 'string'
+        ? { ...log, responseBody: redactSecrets(log.responseBody) }
+        : log;
+    const redactErrorMessage = (error) => {
+        if (!error || typeof error !== 'object') return error;
+        if (typeof error.message === 'string') error.message = redactSecrets(error.message);
+        if (typeof error.body === 'string') error.body = redactSecrets(error.body);
+        return error;
+    };
+    const vertexHttpError = (url, response, text) => httpError(url, response, redactSecrets(text));
+    const vertexParseJson = (text, url, log) => {
+        try {
+            return parseJson(text, url, log);
+        } catch (error) {
+            throw redactErrorMessage(error);
+        }
+    };
     const objectBase = joinGcsPath(output.prefix, config.customId);
     const createBody = vertexBatchCreateBody(config);
     const inputName = joinGcsPath(objectBase, 'input.jsonl');
@@ -463,20 +551,40 @@ function createVertexBatchAdapter(config) {
     const getToken = config.getToken;
     const invalidateToken = typeof config.invalidateToken === 'function' ? config.invalidateToken : () => {};
 
-    async function authHeaders(signal, extra) {
+    async function authHeaders(signal, extra, gateway = false) {
         const token = await getToken(signal);
-        return { Authorization: `Bearer ${token}`, ...extra };
+        return { ...(gateway ? customHeaders : {}), Authorization: `Bearer ${token}`, ...extra };
     }
 
     // A 401 means the cached access token was rejected. Drop it and retry as a
     // transient failure so the next tick mints a fresh token; without this the
     // cache would keep serving the same rejected token until its nominal
     // expiry.
-    async function vertexRequest(url, init) {
-        const result = await request(fetchImpl, url, init);
+    async function vertexRequest(url, init, gateway = false) {
+        let result;
+        try {
+            result = await request(fetchImpl, url, {
+                ...init,
+                // The custom gateway is caller-selected; never let a redirect
+                // re-forward Authorization or caller headers to another host.
+                ...(gateway ? { redirect: 'manual' } : {}),
+            });
+        } catch (error) {
+            throw redactErrorMessage(error);
+        }
+        result.log = redactLog(result.log);
+        if (gateway && (result.response.redirected
+            || (result.response.status >= 300 && result.response.status < 400))) {
+            throw new BatchRequestError('Vertex batch HTTP redirect rejected', {
+                transient: false,
+                status: result.response.status,
+                url,
+                log: result.log,
+            });
+        }
         if (result.response.status === 401) {
             invalidateToken();
-            throw new BatchRequestError(result.text.trim().length > 0 ? result.text : 'HTTP 401', {
+            throw new BatchRequestError(redactSecrets(result.text.trim().length > 0 ? result.text : 'HTTP 401'), {
                 transient: true,
                 status: 401,
                 url,
@@ -503,32 +611,32 @@ function createVertexBatchAdapter(config) {
                 body: vertexBatchInputLine(config.body),
                 signal,
             });
-            if (!upload.response.ok) throw httpError(upload.log.url, upload.response, upload.text);
+            if (!upload.response.ok) throw vertexHttpError(upload.log.url, upload.response, upload.text);
 
-            const createHeaders = await authHeaders(signal, { 'Content-Type': 'application/json' });
+            const createHeaders = await authHeaders(signal, { 'Content-Type': 'application/json' }, true);
             const created = await vertexRequest(jobsUrl, {
                 method: 'POST',
                 headers: createHeaders,
                 body: JSON.stringify(createBody),
                 signal,
-            });
+            }, true);
             const log = {
                 ...created.log,
                 startedAt,
                 durationMs: Math.max(0, now() - startedAt),
             };
             if (!created.response.ok) {
-                const error = httpError(jobsUrl, created.response, created.text);
+                const error = vertexHttpError(jobsUrl, created.response, created.text);
                 error.log = log;
                 throw error;
             }
-            const payload = parseJson(created.text, jobsUrl, log);
+            const payload = vertexParseJson(created.text, jobsUrl, log);
             const jobName = isRecord(payload) && typeof payload.name === 'string' ? payload.name : '';
             if (!isValidVertexJobName(jobName)) {
                 throw new BatchRequestError('No valid job name returned from Vertex batch request', {
                     transient: false,
                     url: jobsUrl,
-                    body: created.text,
+                    body: redactSecrets(created.text),
                     log,
                 });
             }
@@ -537,15 +645,15 @@ function createVertexBatchAdapter(config) {
 
         async poll(ref, signal) {
             const url = statusUrl(ref);
-            const headers = await authHeaders(signal);
-            const result = await vertexRequest(url, { method: 'GET', headers, signal });
-            if (!result.response.ok) throw httpError(url, result.response, result.text);
-            const payload = parseJson(result.text, url, result.log);
+            const headers = await authHeaders(signal, undefined, true);
+            const result = await vertexRequest(url, { method: 'GET', headers, signal }, true);
+            if (!result.response.ok) throw vertexHttpError(url, result.response, result.text);
+            const payload = vertexParseJson(result.text, url, result.log);
             if (!isRecord(payload)) {
                 throw new BatchRequestError('Invalid Vertex batch job response', {
                     transient: false,
                     url,
-                    body: result.text,
+                    body: redactSecrets(result.text),
                     log: result.log,
                 });
             }
@@ -564,7 +672,7 @@ function createVertexBatchAdapter(config) {
                     } catch { /* best effort, no retry */ }
                     return {
                         kind: 'failed',
-                        message: jobErrorMessage(payload.error) || 'Vertex batch job failed',
+                        message: redactSecrets(jobErrorMessage(payload.error) || 'Vertex batch job failed'),
                         log: result.log,
                     };
                 }
@@ -574,7 +682,7 @@ function createVertexBatchAdapter(config) {
                     const detail = jobErrorMessage(payload.error);
                     return {
                         kind: 'failed',
-                        message: `Vertex batch expired${detail ? `: ${detail}` : ''}`,
+                        message: `Vertex batch expired${detail ? `: ${redactSecrets(detail)}` : ''}`,
                         log: result.log,
                     };
                 }
@@ -610,8 +718,8 @@ function createVertexBatchAdapter(config) {
                 const url = listObjectsUrl(output.bucket, `${directory}/`, pageToken);
                 const headers = await authHeaders(signal);
                 const listed = await vertexRequest(url, { method: 'GET', headers, signal });
-                if (!listed.response.ok) throw httpError(url, listed.response, listed.text);
-                const listPayload = parseJson(listed.text, url, listed.log);
+                if (!listed.response.ok) throw vertexHttpError(url, listed.response, listed.text);
+                const listPayload = vertexParseJson(listed.text, url, listed.log);
                 const items = isRecord(listPayload) && Array.isArray(listPayload.items) ? listPayload.items : [];
                 for (const item of items) {
                     if (!isRecord(item) || typeof item.name !== 'string') continue;
@@ -628,11 +736,14 @@ function createVertexBatchAdapter(config) {
                 const url = downloadObjectUrl(output.bucket, name);
                 const headers = await authHeaders(signal);
                 const downloaded = await vertexRequest(url, { method: 'GET', headers, signal });
-                if (!downloaded.response.ok) throw httpError(url, downloaded.response, downloaded.text);
+                if (!downloaded.response.ok) throw vertexHttpError(url, downloaded.response, downloaded.text);
                 const parsed = parsePredictionLines(downloaded.text);
                 if (parsed) {
+                    const safe = parsed.kind === 'failed'
+                        ? { ...parsed, message: redactSecrets(parsed.message) }
+                        : parsed;
                     return {
-                        ...parsed,
+                        ...safe,
                         log: {
                             url,
                             method: 'GET',
@@ -658,13 +769,13 @@ function createVertexBatchAdapter(config) {
 
         async cancel(ref, signal) {
             const url = `${statusUrl(ref)}:cancel`;
-            const headers = await authHeaders(signal, { 'Content-Type': 'application/json' });
-            const result = await vertexRequest(url, { method: 'POST', headers, body: '{}', signal });
+            const headers = await authHeaders(signal, { 'Content-Type': 'application/json' }, true);
+            const result = await vertexRequest(url, { method: 'POST', headers, body: '{}', signal }, true);
             if (result.response.ok || result.response.status === 400
                 || result.response.status === 404 || result.response.status === 409) {
                 return;
             }
-            throw httpError(url, result.response, result.text);
+            throw vertexHttpError(url, result.response, result.text);
         },
     };
     return adapter;
@@ -825,6 +936,7 @@ module.exports = {
     hasRejectedGcsPrefix,
     isValidVertexJobName,
     isTransientStatus,
+    normalizeUserHeaders,
     parseServiceAccountJson,
     request,
 };
