@@ -45,10 +45,10 @@ import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter
 // Recovered text applies the same request-layer hooks as the live path's
 // `type === 'success'` branch (risuEscape when escapeOutput was snapshotted,
 // then pluginV2.replacerafterRequest for non-streaming and decoupled-streaming
-// jobs, including whole-result provider batches). Live-generation chat-pipeline extras — editoutput scripts, triggers,
-// emotion detection, translate, TTS, auto-continue — are not replayed: they
-// are live-pipeline behavior, and re-running them out of band could fire side
-// effects on a chat the user is not even looking at.
+// jobs, including whole-result provider batches). The chat output pipeline
+// reads the selected chat's context, so recovery marks newly written replies
+// recoveredOutputPending instead of running it out of band. The chat screen
+// runs it once the chat is open (process/recoveredReply.ts).
 
 export interface ModelJobRecord {
     id: string
@@ -365,6 +365,7 @@ function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: str
         time: Date.now(),
         chatId: job.generationId ?? uuidv4(),
         generationInfo: recoveredGenerationInfo(job, journal),
+        recoveredOutputPending: true,
     }
     if (loc.char.chaId) message.saying = loc.char.chaId
     loc.chat.message.push(message)
@@ -545,6 +546,8 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     const message = loc.chat.message[index]
     if (!message || (message.data?.length ?? 0) >= text.length) return false
     message.data = text
+    // The live run died before its output pipeline; the chat screen runs it.
+    message.recoveredOutputPending = true
     bumpReload(loc)
     return true
 }
@@ -595,10 +598,20 @@ function hasInlineErrorOnly(loc: LocatedChat, index: number): boolean {
     return message?.role === 'char' && isInlineErrorOnly(message.data)
 }
 
-function replaceInlineError(loc: LocatedChat, index: number, data: string, job: ModelJobRecord): boolean {
+function replaceInlineError(
+    loc: LocatedChat,
+    index: number,
+    data: string,
+    job: ModelJobRecord,
+    // True when `data` is the recovered reply (not another error): the live
+    // send gave up before its output pipeline ran, so the chat screen runs it,
+    // as for an inserted or filled recovery.
+    isReply = false,
+): boolean {
     const message = loc.chat.message[index]
     if (!message || message.data === data) return false
     message.data = data
+    if (isReply) message.recoveredOutputPending = true
     // throwError's message carries no message-level chatId; stamp it like a
     // live push so a later continue (which restamps generationInfo) still
     // matches this job.
@@ -785,7 +798,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                 }
             } else if (hasInlineErrorOnly(targetLoc, targetExistingIdx)) {
                 const metadataChanged = mergeRecoveredGenerationInfo(targetLoc.chat.message[targetExistingIdx], job, result)
-                const textChanged = replaceInlineError(targetLoc, targetExistingIdx, finalText, job)
+                const textChanged = replaceInlineError(targetLoc, targetExistingIdx, finalText, job, true)
                 mutated = metadataChanged || textChanged
                 diag(`recover ${job.id.slice(0, 8)}: replaced inline error idx=${targetExistingIdx}`)
             } else if (shouldRunAfterRequest) {
@@ -838,6 +851,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                     return
                 } else {
                     postMsg.data = base + finalSuffix
+                    postMsg.recoveredOutputPending = true
                     postCont.applied = true
                     mergeRecoveredGenerationInfo(postMsg, job, result)
                     bumpReload(postLoc)
@@ -855,6 +869,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
                     diag(`recover ${job.id.slice(0, 8)}: streaming continuation already complete idx=${targetExistingIdx} -> marked applied`)
                 } else if (current === base || (current.startsWith(base) && result.text.startsWith(current.slice(base.length)) && current.length < full.length)) {
                     existingMsg.data = full
+                    existingMsg.recoveredOutputPending = true
                     cont.applied = true
                     mergeRecoveredGenerationInfo(existingMsg, job, result)
                     bumpReload(targetLoc)
