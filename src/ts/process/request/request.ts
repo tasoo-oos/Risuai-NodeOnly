@@ -27,6 +27,7 @@ import {
     prepareAnthropicChatRequest,
     sendGoogleChatRequest, streamGoogleChatRequest, previewGoogleChatRequest, prepareGoogleChatRequest,
     runToolLoop,
+    ModelPresetAdapterError,
     type AdapterCacheContext,
     type GeminiPreparedRequest,
     type AdapterChatMessage, type AdapterChatOptions, type AdapterChatResponse,
@@ -41,13 +42,14 @@ import { pumpPresetStream } from "./presetStreamPump";
 import { interceptPresetBody, withPresetInterceptors } from "./bodyInterceptors";
 import { bodyIntercepterStore } from "../../stores.svelte";
 import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
+import { isGoogleRateLimitRetryTarget, withRateLimitRetry } from "./rateLimitRetry";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision, presetAnthropicCacheTtl } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
-    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, clearStatus,
+    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge, clearStatus, markPhase,
     type RequestKind,
 } from "src/ts/status/requestStatus";
 import type { ProviderBatchJob, ProviderJobResult, ProviderRequestJob } from './providerJob';
@@ -1324,8 +1326,10 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // that is the key the per-message viewer looks up (alertRequestData sends
     // genInfo.generationId).
     const logSource: RequestLogSource = arg.logSource ?? (arg.previewBody ? 'preview' : toLogSource(mode))
+    const googleRateLimitRetry = isGoogleRateLimitRetryTarget(kind, preset.profileSnapshot.providerBaseId)
     const logScope = createRequestLogScope({
         category: 'llm',
+        deduplicate429Bodies: googleRateLimitRetry,
         source: logSource,
         chatId: genId,
         generationId: genId,
@@ -1407,7 +1411,19 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // scope: it rides proxiedFetch directly, and admitting it would let a
     // cachedContents call land where the chat request's usage belongs.
     if (useServerJob) logScope.setRoute('job')
-    const fetchImpl = withPresetInterceptors(logScope.wrap(transportFetch), preset.profileSnapshot, bodyIntercepterStore)
+    const interceptedFetch = withPresetInterceptors(logScope.wrap(transportFetch), preset.profileSnapshot, bodyIntercepterStore)
+
+    // Google (AI Studio / Vertex) answers 429 RESOURCE_EXHAUSTED when shared
+    // capacity is busy; re-send at a fixed interval until it clears or the
+    // user stops. Each attempt runs the preset hooks once and logs the edited
+    // body; a transport fallback within that attempt reuses it.
+    const fetchImpl = googleRateLimitRetry
+        ? withRateLimitRetry(interceptedFetch, {
+            onRetry: () => {
+                if (reportStatus) safeStatus(() => markPhase(genId, 'retrying', Date.now()))
+            },
+        })
+        : interceptedFetch
 
     // Vision gate: send attached images when the adapter implements image wire AND
     // either the profile declares the 'vision' capability OR the user opted in via
@@ -1807,7 +1823,10 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             // chat): a re-send would only hit the per-chat guard again, so
             // spending the retry budget here just replaces the real failure
             // text with "busy" (issue #87).
-            noRetry: err instanceof ModelJobBusyError || err instanceof ModelJobConnectionLostError,
+            noRetry: err instanceof ModelJobBusyError || err instanceof ModelJobConnectionLostError
+                // A Google 429 that survived the fixed-interval retry cap above:
+                // another outer retry round would only repeat the whole cap.
+                || (googleRateLimitRetry && err instanceof ModelPresetAdapterError && err.kind === 'rate-limit'),
         }
     }
 }

@@ -13,7 +13,7 @@
 //
 // One entry per outgoing fetch. Entries are held until the scope closes so
 // the adapter's authoritative token usage (known only after the stream ends)
-// lands on the same row, then all of them are POSTed in one batch.
+// lands on the same row, then they are POSTed in insertion order.
 
 import { getDatabase } from './storage/database.svelte'
 import { getClientId } from './log'
@@ -40,6 +40,8 @@ export interface RequestLogScopeInit {
     model?: string
     provider?: string
     logPlugin?: string
+    /** Google preset retries: keep the repeated prompt on the last attempt. */
+    deduplicate429Bodies?: boolean
     route?: RequestLogRoute
     streaming?: boolean
 }
@@ -198,6 +200,9 @@ function headersToString(headers: unknown): string | undefined {
         return undefined
     }
 }
+
+// server/node/request-logs.cjs drops the oldest rows of larger batches.
+const MAX_BATCH_SIZE = 50
 
 async function send(entries: PendingEntry[]): Promise<void> {
     if (entries.length === 0) return
@@ -403,7 +408,7 @@ export interface RequestLogScope {
      *  on the wire differ from what the caller handed in (body interceptors). */
     setRequestBody(body: string): void
     setRoute(route: RequestLogRoute): void
-    /** Await in-flight body assembly, then POST every entry as one batch. */
+    /** Await in-flight body assembly, then POST every entry in order. */
     close(): Promise<void>
 }
 
@@ -422,6 +427,7 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
     const entries: PendingEntry[] = []
     const settling: Promise<void>[] = []
     let closed = false
+    let previousBody: string | undefined
 
     const wrap = (base: typeof fetch): typeof fetch => {
         return (async (input: RequestInfo | URL, reqInit?: RequestInit): Promise<Response> => {
@@ -444,6 +450,18 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
                 requestHeaders: headersToString(reqInit?.headers),
                 requestBody: bodyToString(reqInit?.body),
                 clientId: getClientId(),
+            }
+            // Do not drop the last 429 while waiting: Stop or the attempt cap
+            // can end the chain there. Compare before media stripping so two
+            // different images with the same placeholder never count as equal.
+            if (init.deduplicate429Bodies) {
+                const previous = entries.at(-1)
+                const body = typeof reqInit?.body === 'string' ? reqInit.body : undefined
+                if (previous?.status === 429 && previous.url === url && previous.method === entry.method
+                    && body !== undefined && body === previousBody && previous.requestBody === entry.requestBody) {
+                    previous.requestBody = undefined
+                }
+                previousBody = body
             }
             entries.push(entry)
 
@@ -604,7 +622,9 @@ export function createRequestLogScope(init: RequestLogScopeInit): RequestLogScop
             if (settling.length > 0) {
                 await Promise.allSettled(settling)
             }
-            await send(entries)
+            for (let i = 0; i < entries.length; i += MAX_BATCH_SIZE) {
+                await send(entries.slice(i, i + MAX_BATCH_SIZE))
+            }
         },
     }
 }

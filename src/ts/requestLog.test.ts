@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { withRateLimitRetry } from './process/request/rateLimitRetry'
 
 // The collector reaches globalApi only for the auth header; stub it so the
 // test doesn't drag the whole storage graph in.
@@ -74,6 +75,61 @@ describe('createRequestLogScope', () => {
         expect(entry.requestBody).toBe('{"messages":[]}')
         expect(entry.responseBody).toBe('{"ok":true}')
         expect(entry.durationMs).toBeGreaterThanOrEqual(0)
+    })
+
+    it('logs every 429 response but keeps the identical prompt only on the final attempt', async () => {
+        const scope = createRequestLogScope({ category: 'llm', source: 'main', deduplicate429Bodies: true })
+        const body = '{"contents":["hello"]}'
+        const sent: unknown[] = []
+        const request = withRateLimitRetry(scope.wrap(async (_, init) => {
+            sent.push(init?.body)
+            return sent.length < 3 ? jsonResponse(`busy ${sent.length}`, 429) : jsonResponse('done')
+        }), { delayMs: 0 })
+        expect(await (await request('https://x.test', { body })).text()).toBe('done')
+        scope.setUsage({ inputTokens: 100 })
+        await scope.close()
+
+        expect(sent).toEqual([body, body, body])
+        expect(posted[0].map(e => [e.status, e.requestBody, e.responseBody, e.inputTokens])).toEqual([
+            [429, undefined, 'busy 1', undefined],
+            [429, undefined, 'busy 2', undefined],
+            [200, body, 'done', 100],
+        ])
+    })
+
+    it('retains the last 429 prompt when stopped before the next attempt', async () => {
+        const scope = createRequestLogScope({ category: 'llm', source: 'main', deduplicate429Bodies: true })
+        const controller = new AbortController()
+        const request = withRateLimitRetry(scope.wrap(async () => jsonResponse('busy', 429)), {
+            delayMs: 0,
+            onRetry: ({ attempt }) => { if (attempt === 3) controller.abort() },
+        })
+        await expect(request('https://x.test', { body: 'prompt', signal: controller.signal }))
+            .rejects.toMatchObject({ name: 'AbortError' })
+        await scope.close()
+        expect(posted[0].map(e => e.requestBody)).toEqual([undefined, 'prompt'])
+    })
+
+    it('keeps all 60 exhausted attempts within the server batch limit, with one final body', async () => {
+        const scope = createRequestLogScope({ category: 'llm', source: 'main', deduplicate429Bodies: true })
+        const wrapped = scope.wrap(async () => jsonResponse('busy', 429))
+        for (let n = 0; n < 60; n++) await (await wrapped('https://x.test', { body: 'prompt' })).text()
+        await scope.close()
+        expect(posted.map(batch => batch.length)).toEqual([50, 10])
+        expect(posted.flat().filter(e => e.requestBody != null)).toEqual([posted[1][9]])
+        expect(posted[1][9]).toMatchObject({ status: 429, requestBody: 'prompt' })
+    })
+
+    it.each([false, true])('keeps distinct requests, including other tool turns (deduplicate=%s)', async enabled => {
+        const scope = createRequestLogScope({ category: 'llm', source: 'main', deduplicate429Bodies: enabled })
+        const statuses = [429, 429, 429, 429, 200, 200]
+        const wrapped = scope.wrap(async () => jsonResponse('result', statuses.shift()))
+        for (const [url, body, method] of [
+            ['a', 'A', 'POST'], ['a', 'B', 'POST'], ['b', 'B', 'POST'], ['b', 'B', 'PUT'],
+            ['b', 'B', 'PUT'], ['b', 'B', 'PUT'],
+        ]) await (await wrapped(`https://x.test/${url}`, { method, body })).text()
+        await scope.close()
+        expect(posted[0].map(e => e.requestBody)).toEqual(['A', 'B', 'B', enabled ? undefined : 'B', 'B', 'B'])
     })
 
     it('assembles a streamed response instead of a placeholder', async () => {
