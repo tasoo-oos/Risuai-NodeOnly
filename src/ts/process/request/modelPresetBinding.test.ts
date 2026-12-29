@@ -17,6 +17,7 @@ import {
     applyPromptPresetParams,
     presetSupportsVision,
     presetAnthropicCacheTtl,
+    resolveClassicFallbackModels,
 } from './modelPresetBinding'
 import { emptyModelBinding, legacySlotValue, parseLegacySlot } from 'src/ts/preset/types'
 
@@ -236,6 +237,43 @@ describe('resolveChatMaxResponseTokens — the bug: stray legacy db.maxResponse 
         mockDb.modelPresets = [presetWith()]
         const chat = { useModelPreset: true, modelBinding: bindingWith('p-main') } as any
         expect(resolveChatMaxResponseTokens(chat)).toBe(500)
+    })
+
+    test('Anthropic preset with no output-token value reserves the max_tokens its adapter sends', () => {
+        // The anthropic-messages adapter puts max_tokens: 4096 on the wire when
+        // the body has none, so the budget must reserve that, not db.maxResponse.
+        mockDb.maxResponse = 65535
+        const preset = presetWith()
+        preset.profileSnapshot.adapterKind = 'anthropic-messages'
+        mockDb.modelPresets = [preset]
+        const chat = { useModelPreset: true, modelBinding: bindingWith('p-main') } as any
+        expect(resolveChatMaxResponseTokens(chat)).toBe(4096)
+    })
+})
+
+describe('resolveClassicFallbackModels — classic fallbacks never apply to a ModelPreset request', () => {
+    beforeEach(() => {
+        mockDb.fallbackModels = { model: ['gpt-4o'], memory: ['claude-3-haiku'], emotion: [], translate: [], otherAx: [] }
+    })
+
+    test('preset-bound main request gets no classic fallback', () => {
+        const chat = { useModelPreset: true, modelBinding: bindingWith('p-main') } as any
+        expect(resolveClassicFallbackModels(chat, 'model')).toEqual([])
+    })
+
+    test('preset-bound aux request (sub slot) gets no classic fallback', () => {
+        const binding = bindingWith('p-main')
+        binding.sub = 'p-main'
+        const chat = { useModelPreset: true, modelBinding: binding } as any
+        expect(resolveClassicFallbackModels(chat, 'memory')).toEqual([])
+    })
+
+    test('classic chat keeps its configured fallbacks (as a copy)', () => {
+        const chat = { useModelPreset: false } as any
+        const list = resolveClassicFallbackModels(chat, 'model')
+        expect(list).toEqual(['gpt-4o'])
+        list.push('')
+        expect(mockDb.fallbackModels.model).toEqual(['gpt-4o'])
     })
 })
 
