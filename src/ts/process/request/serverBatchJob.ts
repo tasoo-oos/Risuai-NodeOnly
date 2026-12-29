@@ -231,7 +231,9 @@ export class ServerBatchJob implements ProviderBatchJob {
         this.claimTimeoutMs = options.claimTimeoutMs ?? SERVER_BATCH_CLAIM_TIMEOUT_MS
         this.cancelTimeoutMs = options.cancelTimeoutMs ?? SERVER_BATCH_CANCEL_TIMEOUT_MS
         this.sleep = options.sleep ?? sleepDefault
-        this.fetchImpl = options.fetchImpl ?? fetch
+        // Calling an unbound Window.fetch as this.fetchImpl() passes the job
+        // as its receiver, so browsers reject every poll before it reaches Node.
+        this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
         this.onRequestLog = options.onRequestLog
         this.requestLog = options.requestLog
         this.auxiliary = options.auxiliary === true
