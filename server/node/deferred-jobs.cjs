@@ -17,6 +17,7 @@ const DIGEST_RE = /^[0-9a-f]{64}$/;
 const MAX_TOOLS = 32;
 const MAX_TOOL_ROUNDS = 8;
 const MAX_ACTION_BYTES = 256 * 1024;
+const MAX_ERROR_CHARS = 16 * 1024;
 const MAX_TOOL_DESCRIPTION = 16384;
 const MAX_SCHEMA_PATTERN = 4096;
 const MAX_SCHEMA_REF = 2048;
@@ -589,9 +590,20 @@ const TERMINAL_HINTS = new Map([
     ['deadline_exceeded', 'the interaction exceeded its execution deadline'],
 ]);
 
-function httpFailure(prefix, status) {
-    const hint = HTTP_HINTS[status];
-    return `${prefix} HTTP ${status}${hint ? `: ${hint}` : ''}`;
+const REDACTED_ERROR_FIELDS = new Set([
+    'headers', 'requestheaders', 'authorization', 'cookie', 'apikey', 'accesstoken', 'refreshtoken',
+    'privatekey', 'password', 'credential', 'credentials', 'request', 'input', 'systeminstruction', 'steps',
+]);
+
+// Job errors are persisted and shown in the client. Include Vertex's error
+// (including unfamiliar codes and details), never the full interaction or HTML.
+function providerFailure(prefix, hint, error, redact) {
+    const message = hint ? `${prefix}: ${hint}` : prefix;
+    if (error == null || !isSafeJson(error)) return message;
+    const detail = redact(JSON.stringify(error, (key, value) =>
+        REDACTED_ERROR_FIELDS.has(key.replace(/[-_]/g, '').toLowerCase()) ? '[REDACTED]' : value));
+    if (detail.length > MAX_ERROR_CHARS) return `${message}: ${detail.slice(0, MAX_ERROR_CHARS)}… [truncated]`;
+    return `${message}: ${detail}`;
 }
 
 function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate, initialPollMs = 3000 }) {
@@ -651,22 +663,24 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
             throw new BatchRequestError(`Gemini Deferred HTTP ${status}: redirect rejected`, { status, log });
         }
         if (cancel && status === 409) return { log };
+        let payload;
+        try {
+            payload = JSON.parse(text);
+        } catch { /* Non-JSON failures still have an HTTP status; cancel may return no body. */ }
         if (!response.ok) {
             if (status === 401) invalidate();
-            const error = new BatchRequestError(httpFailure('Gemini Deferred', status), {
+            const message = providerFailure(`Gemini Deferred HTTP ${status}`, HTTP_HINTS[status], payload?.error, redact);
+            const error = new BatchRequestError(message, {
                 status, transient: status === 401 || isTransientStatus(status), log,
             });
             error.retryAfterMs = retryAfter;
             throw error;
         }
-        try {
-            const payload = JSON.parse(text);
-            if (!isRecord(payload)) throw new Error('invalid object');
-            return { payload, log, retryAfter };
-        } catch {
-            if (cancel) return { log }; // A successful cancel may return no representation; poll once more.
+        if (!isRecord(payload)) {
+            if (cancel) return { log };
             throw new BatchRequestError('Invalid Gemini Deferred response', { status, log });
         }
+        return { payload, log, retryAfter };
     }
 
     return {
@@ -723,7 +737,7 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
                 }
                 case 'failed': {
                     const hint = TERMINAL_HINTS.get(payload.error?.code);
-                    const message = `Gemini Deferred interaction failed${hint ? `: ${hint}` : ''}`;
+                    const message = providerFailure('Gemini Deferred interaction failed', hint, payload.error, redact);
                     return { kind: 'failed', message, log };
                 }
                 default:

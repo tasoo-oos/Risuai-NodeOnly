@@ -200,9 +200,10 @@ describe('durable Gemini Deferred interactions', () => {
         ['cancelled', 'aborted', 'Batch canceled'],
         ['private-unknown', 'failed', 'Invalid Gemini Deferred interaction status'],
         ['completed', 'failed', 'Gemini Deferred response contained no answer text'],
-    ])('handles %s without persisting provider details', async (status, local, error) => {
+    ])('handles %s without persisting unrelated provider data', async (status, local, error) => {
         const dir = saveDir()
-        const { fetchImpl } = google({ [GET]: () => json({ status, error: { message: 'private-prompt-echo' } }) })
+        const { fetchImpl } = google({ [GET]: () => json({ status, input: body().input,
+            error: status === 'failed' ? undefined : { message: 'private-prompt-echo' } }) })
         const jobs = store(dir, fetchImpl)
         const submitted = await jobs.createBatchJob(args())
         const job = await terminal(jobs, submitted.jobId)
@@ -273,17 +274,55 @@ describe('durable Gemini Deferred interactions', () => {
         expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
     })
 
-    it.each([400, 403, 404, 200])('reports an actionable sanitized HTTP %s or terminal error', async (status) => {
-        const { fetchImpl } = google({
-            [GET]: () => json({ status: 'failed', error: { code: 'permission_denied', message: 'private-message' } }, status),
-        })
+    it('preserves unknown Vertex error codes and nested details in the job error, not the journal', async () => {
+        const dir = saveDir()
+        const error = { code: 'backend_error', message: 'Inference failed', details: [{ reason: 'INTERNAL', retry: false }] }
+        const { fetchImpl } = google({ [GET]: () => json({ id: ID, status: 'failed', error, input: body().input }) })
+        const jobs = store(dir, fetchImpl)
+        const result = await jobs.createBatchJob(args())
+        const job = await terminal(jobs, result.jobId)
+        const message = `Gemini Deferred interaction failed: ${JSON.stringify(error)}`
+        expect(job).toMatchObject({ status: 'failed', error: message, batchMessage: message, batchResult: { status: 200 } })
+        expect(dbRow(dir, job.id)).toMatchObject({ error: message, batch_message: message, batch_credential: null })
+        expect(fs.statSync(jobs.journalPath(job.id)).size).toBe(0)
+    })
+
+    it('redacts echoed credentials and request data before bounding the persisted error', async () => {
+        const dir = saveDir()
+        const key = 'private-gateway-credential'
+        const { fetchImpl } = google({ [GET]: () => json({ status: 'failed', error: {
+            message: `Cannot proceed: Bearer private-bearer ${key}`,
+            details: [{ request_headers: { auth: 'private-header' }, input: body().input, accessToken: 'private-token' }],
+            extra: 'x'.repeat(20_000),
+        } }) })
+        const jobs = store(dir, fetchImpl)
+        const result = await jobs.createBatchJob(args({ headers: { 'X-Gateway-Key': key } }))
+        const job = await terminal(jobs, result.jobId)
+        expect(job.error).toContain('Cannot proceed: [REDACTED] [REDACTED]')
+        expect(job.error).toMatch(/\[truncated\]$/)
+        expect(job.error.length).toBeLessThan(17_000)
+        expect(JSON.stringify(dbRow(dir, job.id))).not.toContain('private')
+    })
+
+    it.each([400, 403, 404, 200])('keeps the hint and Vertex error for HTTP %s', async (status) => {
+        const error = { code: 'permission_denied', message: 'Access denied' }
+        const { fetchImpl } = google({ [GET]: () => json({ status: 'failed', error }, status) })
         const jobs = store(saveDir(), fetchImpl)
         const result = await jobs.createBatchJob(args())
         const job = await terminal(jobs, result.jobId)
         const hint = status === 400 ? 'API state storage' : status === 404 ? 'not found or has expired' : 'Vertex AI access'
         expect(job.status).toBe('failed')
         expect(job.error).toContain(hint)
-        expect(JSON.stringify(job)).not.toContain('private-message')
+        expect(job.error).toContain(JSON.stringify(error))
+    })
+
+    it('does not expose non-JSON gateway errors', async () => {
+        const { fetchImpl } = google({ [GET]: () => new Response('<html>private</html>', { status: 400 }) })
+        const jobs = store(saveDir(), fetchImpl)
+        const result = await jobs.createBatchJob(args())
+        const job = await terminal(jobs, result.jobId)
+        expect(job.error).toContain('Gemini Deferred HTTP 400')
+        expect(job.error).not.toContain('private')
     })
 
     it('leaves the running badge text to the client locale', async () => {
