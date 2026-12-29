@@ -495,6 +495,19 @@ function toolAction(calls, tool, interactionId) {
     return { body, action: digest(steps.map((step) => [step.id, step.name]).sort()) };
 }
 
+function isGatewayCredential(name, value) {
+    const candidate = value.trim();
+    // Header-shaped response data is excluded structurally. Only redact
+    // credential-like values from free text: ordinary gateway options such
+    // as `test` and `1` are common in legitimate answers and timestamps.
+    if (candidate.length < 16) return false;
+    if (/(?:^|[-_])(?:api[-_]?key|key|auth(?:entication|orization)?|token|secret|password|credentials?|signature)(?:$|[-_])/i.test(name)) return true;
+    if (/^(?:Bearer|Basic) [A-Za-z0-9._~+/-]{16,}=*$/i.test(candidate)) return true;
+    return /^[a-f\d]{32,}$/i.test(candidate)
+        || (/^[A-Za-z0-9_+/=-]{24,}$/.test(candidate)
+            && /[A-Z]/.test(candidate) && /[a-z]/.test(candidate) && /\d/.test(candidate));
+}
+
 function gatewayRedactor(values) {
     const secrets = [...new Set(values.flatMap((value) => {
         if (!value) return [];
@@ -587,7 +600,8 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
     // Caller headers for the configured gateway only (validated by the job
     // layer). Never forwarded to the OAuth token exchange.
     const customHeaders = isRecord(headers) ? headers : {};
-    const headerSecrets = Object.values(customHeaders);
+    const headerSecrets = Object.entries(customHeaders).filter(([name, value]) => isGatewayCredential(name, value))
+        .map(([, value]) => value);
     const recentTokens = [];
     let redact = gatewayRedactor(headerSecrets);
 
@@ -670,9 +684,7 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
             const payloadBody = body;
             body = undefined;
             const { payload, log } = await call(jobsUrl, 'POST', signal, payloadBody);
-            if (!validInteractionId(payload.id) || payload.id === previousInteractionId
-                || recentTokens.some((token) => payload.id.includes(token))
-                || headerSecrets.some((value) => payload.id === value.trim())) {
+            if (!validInteractionId(payload.id) || payload.id === previousInteractionId || redact(payload.id) !== payload.id) {
                 throw new BatchRequestError('No valid interaction id returned from Gemini Deferred', { log });
             }
             return { ref: { interactionId: payload.id }, log };

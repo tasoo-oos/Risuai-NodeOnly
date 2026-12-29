@@ -124,7 +124,7 @@ describe('durable Gemini Deferred interactions', () => {
     it.each(['completed', 'incomplete', 'requires_continuation'])('journals enriched provider metadata and only new output steps for %s', async (status) => {
         const dir = saveDir()
         const usage = { total_input_tokens: 23, total_cached_tokens: 4, total_output_tokens: 7, total_thought_tokens: 2, total_tokens: 32 }
-        const thought = { type: 'thought', summary: [text('new thought')] }
+        const thought = { type: 'thought', summary: [text('new thought for test 1')] }
         const newThought = {
             ...thought, signature: 'private-signature',
             summary: [...thought.summary, { type: 'image', data: 'private-image' }],
@@ -138,15 +138,18 @@ describe('durable Gemini Deferred interactions', () => {
             created: '2026-12-29T00:00:00Z', updated: '2026-12-29T00:00:01Z',
         }
         const headerValue = 'example-"gateway\\secret'
+        const opaqueValue = 'Z8nAuV1gLx3QwRcB6mF0pTdJ'
+        const ordinaryText = 'new answer: test 1, canary-rollout-on-weekdays'
         const media = newAnswer.content[1]
         const { fetchImpl, calls } = google({
             [GET]: (init) => {
                 const sent = new Headers(init?.headers)
                 const auth = sent.get('authorization')
                 const gatewayKey = sent.get('x-gateway-key')
+                const opaque = sent.get('x-gateway-opaque')
                 return json({
                     ...metadata, status, input: body().input,
-                    debug: { request_headers: { Authorization: auth, 'x-gateway-key': gatewayKey } },
+                    debug: { request_headers: Object.fromEntries(sent) },
                     continuation_token: auth,
                     usage: { ...usage, private: gatewayKey, detail: [{ auth }] },
                     steps: [
@@ -154,7 +157,8 @@ describe('durable Gemini Deferred interactions', () => {
                         { type: 'system_input', content: [text('hidden step')] },
                         { ...newThought, debug: { auth } },
                         { ...newAnswer, content: [
-                            { ...text(`new answer ${auth} ${JSON.stringify(gatewayKey)}`), headers: { auth } },
+                            text(ordinaryText),
+                            { ...text(`${auth} ${JSON.stringify(gatewayKey)} ${opaque}`), headers: { auth } },
                             { ...media, request_headers: { 'x-gateway-key': gatewayKey } },
                         ] },
                     ],
@@ -162,7 +166,10 @@ describe('durable Gemini Deferred interactions', () => {
             },
         })
         const jobs = store(dir, fetchImpl)
-        const submitted = await jobs.createBatchJob(args({ timeoutMs: 60_000, headers: { 'x-gateway-key': headerValue } }))
+        const submitted = await jobs.createBatchJob(args({ timeoutMs: 60_000, headers: {
+            'X-Gateway-Key': headerValue, 'X-Gateway-Opaque': opaqueValue,
+            'X-My-Proxy-Option': 'test', 'X-Gateway-Numeric-Option': '1', 'X-Gateway-Rollout': 'canary-rollout-on-weekdays',
+        } }))
         expect(submitted.error).toBeUndefined()
         const job = await terminal(jobs, submitted.jobId)
         expect(job).toMatchObject({ status: 'done', batchProvider: PROVIDER, adapterKind: PROVIDER, model: MODEL })
@@ -172,9 +179,10 @@ describe('durable Gemini Deferred interactions', () => {
         const journalBody = fs.readFileSync(jobs.journalPath(job.id), 'utf8')
         expect(JSON.parse(journalBody)).toEqual({ ...metadata, status, usage, steps: [
             thought,
-            { type: 'model_output', content: [text('new answer [REDACTED] "[REDACTED]"'), media] },
+            { type: 'model_output', content: [text(ordinaryText), text('[REDACTED] "[REDACTED]" [REDACTED]'), media] },
         ] })
         expect(journalBody).not.toMatch(/prompt-private|old-private-answer|old thought|hidden step|private-bearer|gateway.*secret|request_headers/)
+        expect(journalBody).not.toContain(opaqueValue)
         expect(dbRow(dir, job.id)).toMatchObject({ batch_credential: null, target_origin: URL })
         for (const data of [submitted, job, dbRow(dir, job.id)]) {
             const serialized = JSON.stringify(data)
