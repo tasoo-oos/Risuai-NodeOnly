@@ -1,5 +1,6 @@
 import { Ollama } from 'ollama/dist/browser.mjs';
 import { language } from "../../../lang";
+import { notifyInfo } from '../../alert';
 import { globalFetch, fetchNative } from "../../globalApi.svelte";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
@@ -47,6 +48,7 @@ import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision, presetAnthropicCacheTtl } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
+import { convertInterfaceToSchema, extractJSON } from '../templates/jsonSchema';
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
@@ -66,12 +68,12 @@ import { ServerBatchJob, createServerBatchJob, type ServerBatchSubmitLog } from 
 import { chatGenKey, markBatchWait } from 'src/ts/process/generationState';
 import { BATCH_STATUS_ABANDON_GRACE_MS, wrapBatchStatusJob } from './batchStatusJob';
 import { createPresetBatchToolLoopJob } from './presetBatchToolLoop';
-import { asyncRequestStatusText } from './requestStatusText';
+import { asyncRequestStatusText, deferredPartialWarning } from './requestStatusText';
 import { ANTHROPIC_BATCH_SERVICE_TIER, isAnthropicBatchProvider } from 'src/ts/preset/registry/anthropicBatchTier';
 import {
     isVertexBatchHeaderValue, isVertexGeminiBatchProvider, presetMaySelectVertexBatch, presetSelectsVertexDeferred, readVertexBatchOutputUri,
 } from 'src/ts/preset/registry/vertexBatchTier';
-import { toVertexDeferredRequest, VERTEX_DEFERRED_TIMEOUT_MS, VERTEX_GEMINI_DEFERRED } from './vertexGeminiDeferred';
+import { deferredInspectableBody, deferredToolDefinitions, deferredToolResultBody, parseDeferredToolAction, toDeferredAdapterMessage, toVertexDeferredRequest, VERTEX_DEFERRED_TIMEOUT_MS, VERTEX_GEMINI_DEFERRED } from './vertexGeminiDeferred';
 
 export type ToolCall = {
     name: string;
@@ -306,7 +308,8 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
             // replay the prompt, double-executing tools. after-replacers still run
             // (transform only), but in a try/catch so a throwing plugin can't lose
             // the side-effect record either.
-            if(da.type === 'success' && da.toolExecuted){
+            if(da.type === 'success' && (da.toolExecuted || da.noRetry)){
+                if (!da.toolExecuted && abortSignal?.aborted) return { type: 'fail', result: 'Aborted', noRetry: true }
                 if(arg.escape) da.result = risuEscape(da.result)
                 for(const replacer of pluginV2.replacerafterRequest){
                     try { da.result = await replacer(da.result, model) }
@@ -1098,6 +1101,10 @@ async function submitVertexDeferredOnServer(args: {
     credential: string
     chatId: string
     generationId: string
+    jobKind: 'main' | 'aux'
+    extractJson?: string
+    previousJobId?: string
+    parseToolAction?: (journal: unknown) => AdapterChatResponse
     model: string
     preset: ModelPreset
     arg: RequestDataArgumentExtended
@@ -1113,22 +1120,30 @@ async function submitVertexDeferredOnServer(args: {
         serviceAccountJson: args.credential,
         chatId: args.chatId,
         generationId: args.generationId,
+        kind: args.jobKind,
+        extractJson: args.jobKind === 'main' ? args.extractJson : undefined,
+        toolUse: args.parseToolAction ? true : undefined,
+        previousJobId: args.previousJobId,
+        headers: request.userProject ? { 'x-goog-user-project': request.userProject } : undefined,
         model: args.model,
         modelLabel: args.preset.name,
         inputTokens: arg.generationInfo?.inputTokens,
         outputTokens: arg.generationInfo?.outputTokens,
         maxContext: arg.generationInfo?.maxContext,
-        escapeOutput: arg.escape === true,
-        isContinue: arg.continue === true,
+        escapeOutput: args.jobKind === 'main' && arg.escape === true,
+        isContinue: args.jobKind === 'main' && arg.continue === true,
         timeoutMs: VERTEX_DEFERRED_TIMEOUT_MS,
     })
-    const context = { url: request.url, headers: request.headers, body: JSON.stringify(request.body) }
+    const context = { url: request.url, headers: request.headers, body: JSON.stringify(deferredInspectableBody(request.body)) }
     const outcome: Exclude<PresetBatchSubmitOutcome, { unavailable: true }> = result.kind === 'created'
         ? {
             ok: true, submit: result.submit,
             job: new ServerBatchJob(result.jobId, VERTEX_GEMINI_DEFERRED, {
                 provider: VERTEX_GEMINI_DEFERRED,
                 adapterKind: VERTEX_GEMINI_DEFERRED,
+                auxiliary: args.jobKind === 'aux',
+                extractText: args.extractJson ? (text) => extractJSON(text, args.extractJson!) : undefined,
+                parseToolAction: args.parseToolAction,
                 onRequestLog: args.onRequestLog,
                 requestLog: { batchUrl: context.url, requestHeaders: context.headers, requestBody: context.body },
             }),
@@ -1367,10 +1382,11 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // Uses uuid v4 (crypto.getRandomValues, available over plain HTTP) NOT
     // crypto.randomUUID (secure-context only — would throw on remote HTTP and
     // break the aux request before the try). Reporting is gated by db.showRequestStatus.
-    const genId = arg.chatId ?? `aux-${uuidv4()}`
+    const deferred = presetSelectsVertexDeferred(preset)
+    const deferredMain = deferred && mode === 'model' && !!arg.realChatId && !!arg.chatId
+    const genId = (deferred && !deferredMain ? undefined : arg.chatId) ?? `aux-${uuidv4()}`
     const statusKind = toRequestKind(mode)
     const reportStatus = statusEnabled() && !!genId
-    const deferred = presetSelectsVertexDeferred(preset)
     const streaming = !deferred && resolvePresetStreaming(preset, arg)
 
     // Request logging wraps the transport, so the direct path and the
@@ -1408,7 +1424,8 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
         && TOOL_CAPABLE_ADAPTER_KINDS.includes(kind)
         && (caps?.includes('tools') ?? false)
     const tools = (supportsTools && arg.tools && arg.tools.length > 0)
-        ? arg.tools.map(toAdapterToolDef)
+        ? arg.tools.map(deferred ? (tool) => ({ name: tool.name, description: tool.description,
+            parameters: safeStructuredClone(tool.inputSchema) }) : toAdapterToolDef)
         : undefined
     const canUseAnthropicBatch = isAnthropicPresetBatchCandidate(preset)
     // The prepared header stays authoritative; this cheap check keeps ordinary
@@ -1543,8 +1560,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
     // Keep the preset formatter isolated from caller-owned messages, as on the classic path.
     // Also guarded: reformater runs outside the request try below, so a throw returns
     // a graceful fail instead of propagating (mirrors the previewBody/request catches).
-    const hasDeferredToolsOrMedia = deferred && arg.formated.some((m) =>
-        m.role === 'function' || m.multimodals?.length || (m.role === 'assistant' && m.content?.includes('<tool_call>')))
+    const hasDeferredToolHistory = deferred && arg.formated.some((m) => m.role === 'function')
     try {
         arg.formated = reformater(safeStructuredClone(arg.formated), presetFlags)
     } catch (err) {
@@ -1560,16 +1576,11 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 || preset.profileSnapshot.auth.kind !== 'google-service-account') {
                 return fail('Gemini Deferred requires Vertex AI (Gemini Native) with a Google service account')
             }
-            if (mode !== 'model' || (!arg.previewBody && (!arg.realChatId || !arg.chatId))) {
-                return fail('Gemini Deferred is only available for main chat requests')
-            }
             if (!arg.previewBody && (!isNodeServer || getDatabase().nodeOnlyServerSideRequests !== true)) {
                 return fail('Gemini Deferred requires active Server-Side Requests on the Node server')
             }
-            if (preset.toolUse || hasDeferredToolsOrMedia || arg.imageResponse || arg.schema || arg.extractJson) {
-                return fail('Gemini Deferred supports plain text only, without tools, media or structured output')
-            }
-            if (preset.promptCaching?.enabled) return fail('Gemini Deferred does not support explicit prompt caching')
+            if (hasDeferredToolHistory) return fail('Gemini Deferred: contents cannot include tool history')
+            if (arg.imageResponse) return fail('Gemini Deferred: imageResponse is not supported')
             if (abortSignal?.aborted) return fail('Aborted')
             const serviceAccountJson = credential?.apiKey
             try {
@@ -1578,30 +1589,116 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             } catch {
                 return fail('Gemini Deferred requires valid Google service account JSON')
             }
-            const messages = arg.formated.map((m) => toAdapterMessage(m))
+            const messages = arg.formated.map(toDeferredAdapterMessage)
             // Interactions rejects assistant prefills. A Risu Continue starts a
             // new interaction using full history and a wire-only user prompt.
             if (arg.continue && messages.findLast((m) => m.role !== 'system')?.role === 'assistant') {
                 messages.push({ role: 'user', content: '[Continue the last response]' })
             }
             const prepared = prepareGoogleChatRequestForDeferred(preset, messages, serviceAccountJson)
+            const db = getDatabase()
+            const callerSchema = arg.schema || (db.jsonSchemaEnabled ? db.jsonSchema : undefined)
+            if (callerSchema) {
+                let schema: unknown
+                try {
+                    schema = convertInterfaceToSchema(callerSchema)
+                }
+                catch { return fail(`Gemini Deferred: invalid ${arg.schema ? 'arg.schema' : 'jsonSchema'}`) }
+                const config = prepared.body.generationConfig
+                if (config != null && (typeof config !== 'object' || Array.isArray(config))) return fail('Gemini Deferred: invalid generationConfig')
+                const generation = config as Record<string, unknown> | undefined
+                if (generation?.responseSchema != null || generation?.responseJsonSchema != null) {
+                    return fail(`Gemini Deferred: ${arg.schema ? 'arg.schema' : 'jsonSchema'} conflicts with generationConfig.response${generation.responseSchema != null ? '' : 'Json'}Schema`)
+                }
+                prepared.body.generationConfig = { ...generation, responseJsonSchema: schema }
+            }
+            const definitions = tools?.length ? deferredToolDefinitions(tools) : undefined
+            const convert = (value: GeminiPreparedRequest) => {
+                const request = toVertexDeferredRequest(value, { omitSampling: preset.deferredOmitUnsupportedSampling })
+                // Only explicitly authorized tools from the caller may reach
+                // the provider. Custom body or hook-provided tools were rejected
+                // by the converter, never merged into this declaration list.
+                if (definitions) request.body.tools = definitions
+                return request
+            }
+            const warningsFor = (request: ReturnType<typeof convert>) => [
+                ...(request.omitted.length ? [language.deferredOmittedSettings.replace('{fields}', request.omitted.join(', '))] : []),
+                ...(preset.promptCaching?.enabled ? [language.deferredCacheSkipped] : []),
+            ]
             if (arg.previewBody) {
-                return { type: 'success', result: JSON.stringify(toVertexDeferredRequest(prepared)), model: prepared.modelId, modelLabel: preset.name }
+                const request = convert(prepared)
+                const warnings = warningsFor(request)
+                const { url, method, headers, body } = request
+                return { type: 'success', result: JSON.stringify({ url, method,
+                    headers: request.userProject ? { ...headers, 'x-goog-user-project': request.userProject } : headers,
+                    body: deferredInspectableBody(body), ...(warnings.length && { warnings }),
+                }), model: prepared.modelId, modelLabel: preset.name }
             }
             // Apply the same GenerateContent body hooks as the other Gemini
             // routes, once, then validate/convert the intercepted body.
-            const request = toVertexDeferredRequest(await interceptPresetBatchBody(prepared, preset, abortSignal))
-            return await createPresetBatchJobResponse({
-                preset, wireModel: prepared.modelId, chatId: arg.realChatId,
-                status: { report: reportStatus, genId, kind: statusKind }, abortSignal,
+            const request = convert(await interceptPresetBatchBody(prepared, preset, abortSignal))
+            const extractJson = request.body.response_format
+                ? (arg.extractJson ?? (db.jsonSchemaEnabled ? db.extractJson : undefined)) || undefined : undefined
+            if (extractJson && (!extractJson.trim() || extractJson.length > 1024 || /[\x00-\x1f\x7f]/.test(extractJson))) {
+                return fail('Gemini Deferred: invalid extractJson selector')
+            }
+            const warnings = warningsFor(request)
+            if (warnings.length) notifyInfo(warnings.join(' '))
+            // Main chat tool chains keep the real chat id and the SAME real
+            // generation id on every turn, so the per-chat guard and recovery
+            // can tie the chain together. Auxiliary chains stay isolated from
+            // chat recovery under their own synthetic ids.
+            const auxChainId = definitions && !deferredMain ? `aux-${uuidv4()}` : undefined
+            const seenCallIds = new Set<string>()
+            const schemas = definitions && new Map(definitions.map((tool) => [tool.name, tool.parameters]))
+            const onRequestLog = createBatchRequestLogger({ source: logSource, genId, model: prepared.modelId, provider: VERTEX_GEMINI_DEFERRED, route: () => 'job' })
+            const submit = (body: Record<string, unknown>, previousJobId?: string) => submitVertexDeferredOnServer({
+                request: { ...request, body }, credential: serviceAccountJson,
+                chatId: auxChainId ?? (deferredMain ? arg.realChatId! : genId),
+                generationId: auxChainId ? (previousJobId ? `aux-${uuidv4()}` : auxChainId) : genId,
+                jobKind: deferredMain ? 'main' : 'aux',
+                parseToolAction: schemas ? (journal) => parseDeferredToolAction(journal, schemas, seenCallIds) : undefined,
+                previousJobId, model: prepared.modelId, preset, arg, extractJson, onRequestLog,
+            })
+            const response = await createPresetBatchJobResponse({
+                preset, wireModel: prepared.modelId, chatId: deferredMain ? arg.realChatId : undefined,
+                status: { report: reportStatus && deferredMain, genId, kind: statusKind }, abortSignal,
                 abandonAfterMs: VERTEX_DEFERRED_TIMEOUT_MS + BATCH_STATUS_ABANDON_GRACE_MS,
                 deferred: true,
-                submit: () => submitVertexDeferredOnServer({
-                    request, credential: serviceAccountJson, chatId: arg.realChatId!, generationId: genId,
-                    model: prepared.modelId, preset, arg,
-                    onRequestLog: createBatchRequestLogger({ source: logSource, genId, model: prepared.modelId, provider: VERTEX_GEMINI_DEFERRED, route: () => 'job' }),
-                }),
+                submit: () => submit(request.body),
+                wrapToolLoop: definitions ? (firstJob) => {
+                    let previousJobId = firstJob.id
+                    const loop = createPresetBatchToolLoopJob<Record<string, unknown>>({
+                        firstJob, providerLabel: 'Gemini Deferred', initialMessages: [],
+                        maxSteps: MODEL_PRESET_MAX_TOOL_STEPS, formatReasoning: formatReasoningParts,
+                        executeTool: async (call) => {
+                            // The journal was validated in full before this MCP
+                            // call. Keep tool args and calls out of persisted
+                            // chat markers so a reopened tab can never replay.
+                            const { text } = await executeModelPresetTool(arg, call, true)
+                            return { text }
+                        },
+                        prepareNext: async (convo) => deferredToolResultBody(request.body, convo),
+                        submitNext: async (body) => {
+                            const next = await submit(body, previousJobId)
+                            if (next.ok) previousJobId = next.job.id
+                            return next
+                        },
+                    })
+                    // Even concurrent callers must not execute an action twice.
+                    let active: ReturnType<typeof loop.wait> | undefined
+                    return decorateJob(loop, { wait: (options) => active ??= loop.wait(options) })
+                } : undefined,
             }) ?? fail('Gemini Deferred requires a server with Deferred support')
+            if (deferredMain || response.type !== 'job') return response
+            const result = await resolveRequestJob(response, abortSignal)
+            if (result.type === 'fail') return { ...result, noRetry: true }
+            if (result.type === 'success') {
+                const warning = deferredPartialWarning(result.finishReason)
+                if (warning) notifyInfo(warning)
+                return { ...result, noRetry: true }
+            }
+            return result
         } catch (err) {
             return fail(err instanceof Error ? err.message : String(err))
         } finally {
@@ -2034,23 +2131,24 @@ async function runModelPresetToolLoop(
 async function executeModelPresetTool(
     arg: RequestDataArgumentExtended,
     call: AdapterToolCall,
+    redactErrors = false,
 ): Promise<{ text: string, response: RPCToolCallContent[] }> {
     const tool = (arg.tools ?? []).find(t => t.name === call.name)
     if (!tool) {
-        return { text: 'No tool found with name: ' + call.name, response: [] }
+        return { text: redactErrors ? 'Tool is no longer available' : 'No tool found with name: ' + call.name, response: [] }
     }
     let parsedArgs: unknown
     try {
         parsedArgs = call.arguments ? JSON.parse(call.arguments) : {}
     } catch (e) {
-        return { text: 'Tool call has invalid JSON arguments: ' + (e instanceof Error ? e.message : String(e)), response: [] }
+        return { text: redactErrors ? 'Tool call has invalid JSON arguments' : 'Tool call has invalid JSON arguments: ' + (e instanceof Error ? e.message : String(e)), response: [] }
     }
     try {
         const response = await callTool(call.name, parsedArgs)
         const text = toolResponseText(response)
         return { text: text.length > 0 ? text : 'Tool call returned no text response', response }
     } catch (e) {
-        return { text: 'Tool call failed: ' + (e instanceof Error ? e.message : String(e)), response: [] }
+        return { text: redactErrors ? 'Tool call failed' : 'Tool call failed: ' + (e instanceof Error ? e.message : String(e)), response: [] }
     }
 }
 

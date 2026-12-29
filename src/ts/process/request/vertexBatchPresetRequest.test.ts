@@ -11,6 +11,7 @@ import { bodyIntercepterStore } from 'src/ts/stores.svelte'
 const h = vi.hoisted(() => ({
     fetchNative: vi.fn(),
     recordRequestLog: vi.fn(),
+    callTool: vi.fn(),
     tokenCalls: 0,
     db: {} as Record<string, unknown>,
 }))
@@ -54,7 +55,7 @@ vi.mock('src/ts/plugins/plugins.svelte', () => ({
 }))
 vi.mock('../mcp/mcp', () => ({
     getTools: async () => [],
-    callTool: vi.fn(),
+    callTool: (...args: unknown[]) => h.callTool(...args),
     encodeToolCall: vi.fn(),
     decodeToolCall: vi.fn(),
 }))
@@ -74,12 +75,13 @@ vi.mock('src/ts/preset/adapter/googleServiceAccount/cache', async (importOrigina
     getDefaultServiceAccountTokenCache: () => tokenCache,
 }))
 
-const { requestModelPreset, createPresetBatchJobResponse } = await import('./request')
+const { requestModelPreset, createPresetBatchJobResponse, testModelPreset } = await import('./request')
 const genState = await import('src/ts/process/generationState')
 
 beforeEach(() => {
     h.fetchNative.mockReset()
     h.recordRequestLog.mockReset()
+    h.callTool.mockReset()
     h.tokenCalls = 0
     h.db = {}
 })
@@ -756,7 +758,7 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         }
     })
 
-    test('rejects auxiliary, media, tool, wrong-auth, regional and conflicting inputs instead of silently falling back', async () => {
+    test('rejects invalid media, wrong auth, regional and conflicting inputs instead of silently falling back', async () => {
         h.db = { nodeOnlyServerSideRequests: true }
         const regional = deferredPreset()
         regional.userValues.location = 'us-central1'
@@ -764,8 +766,6 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         conflict.customHeaders = { 'x-vertex-ai-llm-shared-request-type': 'batch' }
         const apiKey = deferredPreset()
         apiKey.profileSnapshot.auth = { ...apiKey.profileSnapshot.auth, kind: 'x-goog-api-key' }
-        const toolPreset = deferredPreset()
-        toolPreset.toolUse = true
         const unsupportedConfig = deferredPreset()
         unsupportedConfig.customBody = { generationConfig: { topK: 10 } }
         const argument = () => requestArg({ realChatId: 'test-chat' })
@@ -775,19 +775,308 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         try {
             for (const [preset, message] of [
                 [regional, 'global endpoint'], [conflict, 'conflicting Shared Request Type'],
-                [apiKey, 'Google service account'], [toolPreset, 'plain text only'], [unsupportedConfig, 'unsupported generation option'],
+                [apiKey, 'Google service account'], [unsupportedConfig, 'generationConfig.topK'],
             ] as const) {
                 expect(await requestModelPreset(argument(), preset)).toMatchObject({ type: 'fail', noRetry: true, result: expect.stringContaining(message) })
             }
-            expect(await requestModelPreset(argument(), deferredPreset(), null, 'memory')).toMatchObject({ type: 'fail', noRetry: true })
             expect(await requestModelPreset(requestArg({ realChatId: 'test-chat', formated: [
-                { role: 'user', content: 'Hi', multimodals: [{ type: 'image', base64: 'AAA' }] },
-            ] }), deferredPreset())).toMatchObject({ type: 'fail', noRetry: true })
+                { role: 'user', content: 'Hi', multimodals: [{ type: 'image', base64: 'data:image/svg+xml;base64,AAAA' }] },
+            ] }), deferredPreset())).toMatchObject({ type: 'fail', noRetry: true, result: expect.stringContaining('inlineData.mimeType') })
             h.db = { nodeOnlyServerSideRequests: false }
             expect(await requestModelPreset(argument(), deferredPreset())).toMatchObject({ type: 'fail', noRetry: true })
             expect(transport).not.toHaveBeenCalled()
             expect(h.tokenCalls).toBe(0)
             expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('awaits auxiliary requests and preset tests under isolated server job IDs', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: true }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url.endsWith('/batch')) { created.push(JSON.parse(String(init?.body))); return jsonResponse({ jobId: `job-${created.length}` }) }
+            if (url.endsWith('/claim')) return jsonResponse({})
+            if (url.endsWith('/stream')) return jsonResponse({ status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"answer":"OK"}' }] }] })
+            return jsonResponse({ id: url.split('/').at(-1), status: 'done' })
+        }) as typeof fetch
+        try {
+            const preset = deferredPreset()
+            preset.userValues.endpointUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/publishers/google/models'
+            preset.customHeaders = { 'x-goog-user-project': 'quota-proj' }
+            preset.customBody = { generationConfig: { topK: 32 }, safetySettings: [] }
+            preset.deferredOmitUnsupportedSampling = true
+            preset.promptCaching = { enabled: true }
+            const res = await requestModelPreset(requestArg({ realChatId: 'main-chat-id', chatId: 'main-gen-id',
+                schema: 'interface Output {\nanswer: string\n}', extractJson: 'answer', formated: [{
+                    role: 'user', content: 'Read attached', multimodals: [{ type: 'audio', base64: 'data:application/pdf;base64,cHJpdmF0ZQ==' }],
+                }],
+            }), preset, null, 'memory')
+            expect(res).toMatchObject({ type: 'success', result: 'OK', noRetry: true })
+            expect(created[0]).toMatchObject({ kind: 'aux', chatId: expect.stringMatching(/^aux-/),
+                jobsUrl: 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/interactions', headers: { 'x-goog-user-project': 'quota-proj' },
+                body: { response_format: { type: 'text', mime_type: 'application/json', schema: { type: 'object' } },
+                    input: [{ type: 'user_input', content: [{ type: 'text', text: 'Read attached' },
+                        { type: 'document', mime_type: 'application/pdf', data: 'cHJpdmF0ZQ==' }] }],
+                },
+            })
+            expect(created[0].chatId).toBe(created[0].generationId)
+            expect(created[0]).not.toHaveProperty('extractJson')
+            expect(created[0].body.response_format.schema).toMatchObject({
+                $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', required: ['answer'],
+            })
+            const preview = await requestModelPreset(requestArg({ previewBody: true }), preset)
+            expect(preview).toMatchObject({ type: 'success', result: expect.stringMatching(/generationConfig\.topK.*explicit prompt caching/) })
+            expect(JSON.stringify(h.recordRequestLog.mock.calls)).not.toMatch(/cHJpdmF0ZQ==|private_key|quota-proj/)
+            expect(preset.customBody).toHaveProperty('generationConfig.topK', 32)
+            expect(await testModelPreset(deferredPreset(), 'preset test')).toMatchObject({ ok: true, message: '{"answer":"OK"}' })
+            expect(created[1]).toMatchObject({ kind: 'aux', chatId: expect.stringMatching(/^aux-/) })
+            expect(created[1].chatId).not.toBe(created[0].chatId)
+            expect(h.tokenCalls).toBe(0)
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('runs a main tool chain on real chat/generation ids, claiming each action before MCP execution', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const tool = {
+            name: 'Dice', description: 'Roll a die',
+            inputSchema: {
+                type: 'object', additionalProperties: false,
+                properties: { sides: { type: 'number', minimum: 1, maximum: 100 } },
+                required: ['sides'],
+            },
+        }
+        const created: any[] = []
+        const calls: string[] = []
+        const actionJournal = {
+            status: 'requires_action', id: 'interaction-private',
+            steps: [{ type: 'function_call', id: 'call-private', name: 'Dice', arguments: { sides: 6 } }],
+        }
+        const finalJournal = {
+            status: 'completed',
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Done.' }] }],
+            usage: { total_input_tokens: 5, total_output_tokens: 1 },
+        }
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push(`${method} ${url}`)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: `job-${created.length}` })
+            }
+            if (/\/api\/model-jobs\/job-\d+\/claim$/.test(url)) return jsonResponse({ success: true, claimed: true })
+            if (/\/api\/model-jobs\/job-\d+\/stream$/.test(url)) {
+                return jsonResponse(url.includes('/job-1/') ? actionJournal : finalJournal)
+            }
+            if (/\/api\/model-jobs\/job-\d+$/.test(url)) {
+                return jsonResponse({ id: url.split('/').at(-1), status: 'done' })
+            }
+            throw new Error(`unexpected ${method} ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: 'SECRET-TOOL-RESULT' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen', tools: [tool],
+            }), preset)
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toMatchObject({ type: 'success', result: 'Done.' })
+
+            expect(h.callTool).toHaveBeenCalledTimes(1)
+            expect(h.callTool).toHaveBeenCalledWith('Dice', { sides: 6 })
+            expect(created).toHaveLength(2)
+            for (const body of created) {
+                expect(body).toMatchObject({
+                    kind: 'main', chatId: 'main-chat', generationId: 'main-gen', toolUse: true,
+                    body: { tools: [{ type: 'function', name: 'Dice', description: 'Roll a die', parameters: tool.inputSchema }] },
+                })
+            }
+            expect(created[0]).not.toHaveProperty('previousJobId')
+            expect(created[0].body.input).toEqual([
+                { type: 'user_input', content: [{ type: 'text', text: 'Reply with exactly: batch ok' }] },
+            ])
+            expect(created[1]).toMatchObject({
+                previousJobId: 'job-1',
+                body: {
+                    previous_interaction_id: 'interaction-private',
+                    input: [{
+                        type: 'function_result', call_id: 'call-private', name: 'Dice',
+                        result: [{ type: 'text', text: 'SECRET-TOOL-RESULT' }],
+                    }],
+                },
+            })
+            expect(created[1].body).not.toHaveProperty('system_instruction')
+            expect(created[1].body).not.toHaveProperty('instructions')
+            expect(calls.filter((call) => call.startsWith('POST /api/model-jobs/job-') && call.endsWith('/claim'))).toHaveLength(2)
+
+            const logged = JSON.stringify(h.recordRequestLog.mock.calls)
+            expect(logged).toContain('[tool results omitted]')
+            expect(logged).toContain('[tool actions omitted]')
+            for (const secret of ['call-private', 'interaction-private', 'SECRET-TOOL-RESULT']) {
+                expect(logged).not.toContain(secret)
+            }
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('a tool action whose exclusive claim is lost fails closed with no MCP call or continuation', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-stale' })
+            }
+            if (url === '/api/model-jobs/job-stale') return jsonResponse({ id: 'job-stale', status: 'done' })
+            if (url === '/api/model-jobs/job-stale/stream') return jsonResponse({
+                status: 'requires_action', id: 'interaction-1',
+                steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+            })
+            if (url === '/api/model-jobs/job-stale/claim') return jsonResponse({ success: true, claimed: false })
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: 'NEVER' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                tools: [{ name: 'Dice', description: 'Roll a die', inputSchema: { type: 'object' } }],
+            }), preset)
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toEqual({
+                type: 'fail', result: 'Gemini Deferred tool action is no longer available',
+            })
+            expect(h.callTool).not.toHaveBeenCalled()
+            expect(created).toHaveLength(1)
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('auxiliary tool chains stay kind aux with isolated chat ids and a fresh generation per turn', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const created: any[] = []
+        const calls: string[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push(`${method} ${url}`)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: `job-aux-${created.length}` })
+            }
+            if (/\/api\/model-jobs\/job-aux-\d+\/claim$/.test(url)) return jsonResponse({ success: true, claimed: true })
+            if (/\/api\/model-jobs\/job-aux-\d+\/stream$/.test(url)) return jsonResponse(url.includes('/job-aux-1/') ? {
+                status: 'requires_action', id: 'interaction-1',
+                steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+            } : {
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'OK' }] }],
+            })
+            if (/\/api\/model-jobs\/job-aux-\d+$/.test(url)) return jsonResponse({ id: url.split('/').at(-1), status: 'done' })
+            throw new Error(`unexpected ${method} ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: '4' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                tools: [{ name: 'Dice', description: 'Roll a die', inputSchema: { type: 'object' } }],
+            }), preset, null, 'memory')
+            expect(res).toMatchObject({ type: 'success', result: 'OK', noRetry: true })
+            expect(created).toHaveLength(2)
+            for (const body of created) {
+                expect(body).toMatchObject({ kind: 'aux', toolUse: true, chatId: expect.stringMatching(/^aux-/) })
+                expect(body.chatId).not.toBe('main-chat')
+                expect(body.generationId).not.toBe('main-gen')
+            }
+            expect(created[0].chatId).toBe(created[0].generationId)
+            expect(created[1].chatId).toBe(created[0].chatId)
+            expect(created[1].generationId).not.toBe(created[0].generationId)
+            expect(created[1].previousJobId).toBe('job-aux-1')
+            expect(h.callTool).toHaveBeenCalledTimes(1)
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('a cancel/claim race (409) fails closed with no MCP call or follow-up batch', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-canceled' })
+            }
+            if (url === '/api/model-jobs/job-canceled') return jsonResponse({ id: 'job-canceled', status: 'done' })
+            if (url === '/api/model-jobs/job-canceled/stream') return jsonResponse({
+                status: 'requires_action', id: 'interaction-1',
+                steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+            })
+            if (url === '/api/model-jobs/job-canceled/claim') return jsonResponse({ error: 'Job was canceled' }, 409)
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: 'NEVER' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                tools: [{ name: 'Dice', description: 'Roll a die', inputSchema: { type: 'object' } }],
+            }), preset)
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toEqual({
+                type: 'fail', result: 'Gemini Deferred tool action claim failed',
+            })
+            expect(h.callTool).not.toHaveBeenCalled()
+            expect(created).toHaveLength(1)
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('old tool-marker history is sent as a neutral placeholder and never re-executes tools', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-history' })
+            }
+            if (url === '/api/model-jobs/job-history') return jsonResponse({ id: 'job-history', status: 'done' })
+            if (url === '/api/model-jobs/job-history/stream') return jsonResponse({
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'OK' }] }],
+            })
+            if (url === '/api/model-jobs/job-history/claim') return jsonResponse({ success: true, claimed: true })
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        try {
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                formated: [
+                    { role: 'user', content: 'Roll' },
+                    { role: 'assistant', content: 'Sure <tool_call>{"name":"Dice","id":"old-call","arg":{"sides":6}}</tool_call> rolled 4.' },
+                ],
+                continue: true,
+            }), deferredPreset())
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toMatchObject({ type: 'success', result: 'OK' })
+            expect(created[0].body.input).toEqual([
+                { type: 'user_input', content: [{ type: 'text', text: 'Roll' }] },
+                { type: 'model_output', content: [{ type: 'text', text: 'Sure [Tool ran on a previous turn] rolled 4.' }] },
+                { type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] },
+            ])
+            expect(h.callTool).not.toHaveBeenCalled()
         } finally { globalThis.fetch = originalFetch }
     })
 

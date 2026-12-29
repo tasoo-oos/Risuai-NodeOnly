@@ -111,6 +111,26 @@ describe('createPresetBatchToolLoopJob', () => {
         expect(statuses).toContain('submitted')
     })
 
+    test('keeps the final turn finish reason so Deferred partial warnings survive the loop', async () => {
+        const first = makeJob('batch-1', async () => ({
+            type: 'success', response: { text: '', toolCalls: [diceCall], finishReason: 'completed', raw: {} },
+        }))
+        const second = makeJob('batch-2', async () => ({
+            type: 'success', response: { text: 'partial answer', finishReason: 'incomplete', raw: {} },
+        }))
+        const job = createPresetBatchToolLoopJob({
+            firstJob: first,
+            providerLabel: 'Gemini Deferred',
+            initialMessages,
+            maxSteps: 8,
+            formatReasoning: () => '',
+            prepareNext: async () => ({}),
+            submitNext: async () => ({ ok: true as const, job: second }),
+            executeTool: async () => ({ text: '4' }),
+        })
+        expect(await job.wait()).toEqual({ type: 'success', result: 'partial answer', finishReason: 'incomplete' })
+    })
+
     test('aborts between prepareNext and submitNext without submitting anything', async () => {
         const controller = new AbortController()
         const first = makeJob('batch-1', async () => success('', [diceCall]))

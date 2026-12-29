@@ -54,6 +54,11 @@ import { parseVertexDeferredResponse, VERTEX_GEMINI_DEFERRED } from './vertexGem
 export interface ModelJobRecord {
     id: string
     chatId: string
+    kind?: 'main' | 'aux'
+    extractJson?: string
+    /** The stored Deferred result is a requires_action tool journal. It is
+     *  owned by the live tool loop and must never be restored or executed. */
+    requiresAction?: boolean
     generationId?: string | null
     adapterKind?: string | null
     /** Model id, recorded at job creation (absent on jobs from older builds). */
@@ -218,13 +223,13 @@ export function decodeJsonJournal(kind: string | null | undefined, text: string)
     return decodeJsonJournalDetailed(kind, text).text
 }
 
-export function decodeJsonJournalDetailed(kind: string | null | undefined, text: string): DecodedJournal {
+export function decodeJsonJournalDetailed(kind: string | null | undefined, text: string, extractText?: (text: string) => string): DecodedJournal {
     const raw: unknown = JSON.parse(text)
     const response = kind === 'anthropic-messages' ? parseAnthropicMessage(raw)
         : kind === 'google-gemini' ? parseGeminiResponse(raw)
         : kind === VERTEX_GEMINI_DEFERRED ? parseVertexDeferredResponse(raw)
         : parseChatCompletion(raw)
-    return { text: formatReasoningParts(response.reasoning) + response.text, usage: response.usage, ...(response.finishReason && { finishReason: response.finishReason }) }
+    return { text: formatReasoningParts(response.reasoning) + (extractText ? extractText(response.text) : response.text), usage: response.usage, ...(response.finishReason && { finishReason: response.finishReason }) }
 }
 
 // --- chat lookup / slot-in --------------------------------------------------
@@ -497,6 +502,9 @@ function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
 }
 
 async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & DecodedJournal) | { ok: false, error: string }> {
+    // Defense in depth: a tool action journal is not a chat answer. Never
+    // decode (or later claim/slot) it even if a caller forgot the entry guard.
+    if (job.requiresAction === true) return { ok: false, error: 'Gemini Deferred tool action was not recovered' }
     const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, { headers: await authHeader() })
     if (!res.ok || !res.body) {
         throw new Error(`model job journal unavailable (HTTP ${res.status})`)
@@ -515,9 +523,15 @@ async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & Decod
     // than turning into a decode error or partial continuation apply.
     const rawBytes = await readAllJobBytes(res, expectedJobBytes(job, res))
     try {
+        let extractText: ((text: string) => string) | undefined
+        if (job.adapterKind === VERTEX_GEMINI_DEFERRED && job.extractJson) {
+            const { extractJSON } = await import('../templates/jsonSchema')
+            const selector = job.extractJson
+            extractText = (text) => extractJSON(text, selector)
+        }
         const decoded = job.streaming
             ? await decodeStreamingJournalDetailed(job.adapterKind, streamFromBytes(rawBytes))
-            : decodeJsonJournalDetailed(job.adapterKind, new TextDecoder('utf-8').decode(rawBytes))
+            : decodeJsonJournalDetailed(job.adapterKind, new TextDecoder('utf-8').decode(rawBytes), extractText)
         if (decoded.text.trim().length === 0) {
             return { ok: false, error: 'Recovered response was empty' }
         }
@@ -627,6 +641,7 @@ function replaceInlineError(
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
 export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
+    if (job.kind === 'aux' || job.requiresAction === true) return
     const existing = recoveringJobs.get(job.id)
     if (existing) return existing
     const task = recoverTerminalJobInner(job).finally(() => {
@@ -934,6 +949,7 @@ const attachedJobs = new Set<string>()
 // guard (client-side complement to the server's 409), publish a 'background'
 // status entry, and poll until terminal → same slot-in as discovery.
 export function attachRunningJob(job: ModelJobRecord): void {
+    if (job.kind === 'aux' || job.requiresAction === true) return
     const genKey = chatGenKey(job.chatId)
     const registeredGenId = job.generationId ?? uuidv4()
     if (attachedJobs.has(job.id)) return
@@ -1121,6 +1137,15 @@ async function pollRunningJob(
             }
             continue
         }
+        if (current.requiresAction === true) {
+            // A recovered poller has no live tool loop: it must never claim,
+            // decode, restore or execute an intermediate requires_action
+            // journal. Release the chat guard and leave the row to the server
+            // (it is excluded from the pending-work guard).
+            diag(`poll ${job.id.slice(0, 8)}: requires_action is not recoverable`)
+            finish('aborted')
+            return
+        }
         diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
         if (isBatch && cancelRequested) {
             // Stop wins: never slot in an answer that arrived after the user
@@ -1181,7 +1206,14 @@ async function listJobs(filter: 'unclaimed' | 'active'): Promise<ModelJobRecord[
     const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader() })
     if (!res.ok) return [] // older server without the job API — recovery is a no-op
     const parsed = await res.json()
-    return Array.isArray(parsed?.jobs) ? parsed.jobs : []
+    // Auxiliary jobs are not chat messages. requires_action tool journals are
+    // owned by a live tool loop and are never recoverable: filtering them here
+    // keeps them out of both recovery and the pending-send jobChatIds set, so
+    // an unclaimed action (no tool has run yet) cannot clear an interrupted
+    // send's resumable record.
+    return Array.isArray(parsed?.jobs)
+        ? parsed.jobs.filter((job: ModelJobRecord) => job?.kind !== 'aux' && job?.requiresAction !== true)
+        : []
 }
 
 // --- pending sends (resumable-send evaluation) ------------------------------

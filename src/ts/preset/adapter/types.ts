@@ -109,6 +109,8 @@ export interface AdapterChatMessage {
     // only — never persisted (history-restored turns reconstruct from fields).
     providerEcho?: unknown
     images?: AdapterImagePart[]          // role:'user' — image attachments (vision)
+    /** Inline user attachments for Deferred Gemini, with an explicit MIME type. */
+    deferredMedia?: { mimeType: string; data: string }[]
     // Native prompt-cache boundary flag, preserved from OpenAIChat.cachePoint
     // (cache prompt card / automaticCachePoint — the same infra Anthropic
     // caching consumes). The google-gemini adapter folds the LAST flagged

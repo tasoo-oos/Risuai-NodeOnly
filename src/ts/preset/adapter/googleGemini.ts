@@ -374,6 +374,7 @@ function toUserParts(message: AdapterChatMessage): GeminiPart[] {
     for (const img of message.images ?? []) {
         parts.push({ inlineData: { mimeType: img.mime ?? 'image/png', data: img.base64 } })
     }
+    for (const inlineData of message.deferredMedia ?? []) parts.push({ inlineData })
     // Gemini rejects an empty parts array; keep at least one part.
     if (parts.length === 0) parts.push({ text: '' })
     return parts

@@ -720,6 +720,98 @@ describe('ServerBatchJob', () => {
             expect((await makeJob(fetchImpl).waitForResponse()).type).toBe('success')
         })
     })
+
+    describe('Deferred tool actions require an exclusive claim before use', () => {
+        const actionJournal = {
+            status: 'requires_action',
+            id: 'interaction-1',
+            steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+        }
+        const toolCalls = [{ id: 'call-1', name: 'Dice', arguments: '{"sides":6}' }]
+        const deferredJob = (fetchImpl: typeof fetch) => new ServerBatchJob('job-1', 'vertex-gemini-deferred', {
+            provider: 'vertex-gemini-deferred',
+            adapterKind: 'vertex-gemini-deferred',
+            fetchImpl,
+            sleep: async () => {},
+            pollMs: 1,
+            parseToolAction: () => ({ text: '', toolCalls, providerEcho: 'interaction-1', raw: null }),
+        })
+
+        test('returns tool calls only after claimed:true', async () => {
+            const { fetchImpl, calls } = fakeFetch(({ url }) => {
+                if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(actionJournal))
+                if (url === '/api/model-jobs/job-1/claim') return json({ success: true, claimed: true })
+                throw new Error(`unexpected ${url}`)
+            })
+            const result = await deferredJob(fetchImpl).waitForResponse()
+            expect(result.type).toBe('success')
+            if (result.type !== 'success') return
+            expect(result.response.toolCalls).toEqual(toolCalls)
+            expect(calls.filter((call) => call.url.endsWith('/claim'))).toHaveLength(1)
+        })
+
+        test('a lost claim fails closed and never returns the tool calls', async () => {
+            const logs: any[] = []
+            const { fetchImpl } = fakeFetch(({ url }) => {
+                if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(actionJournal))
+                if (url === '/api/model-jobs/job-1/claim') return json({ success: true, claimed: false })
+                throw new Error(`unexpected ${url}`)
+            })
+            const job = new ServerBatchJob('job-1', 'vertex-gemini-deferred', {
+                provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', fetchImpl,
+                sleep: async () => {}, pollMs: 1,
+                parseToolAction: () => ({ text: '', toolCalls, providerEcho: 'interaction-1', raw: null }),
+                onRequestLog: (entry) => logs.push(entry),
+            })
+            expect(await job.waitForResponse()).toEqual({ type: 'fail', result: 'Gemini Deferred tool action is no longer available' })
+            expect(job.getStatus().state).toBe('failed')
+            expect(logs[0]).toMatchObject({ success: false, aborted: false })
+        })
+
+        test('a cancel that lands between the status read and the claim fails closed with no retry', async () => {
+            const { fetchImpl, calls } = fakeFetch(({ url }) => {
+                if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(actionJournal))
+                // Another tab/Stop canceled the row after our GET but before
+                // the compare-and-swap claim: the server answers 409.
+                if (url === '/api/model-jobs/job-1/claim') return json({ error: 'Job was canceled' }, 409)
+                throw new Error(`unexpected ${url}`)
+            })
+            const result = await deferredJob(fetchImpl).waitForResponse()
+            expect(result).toEqual({ type: 'fail', result: 'Gemini Deferred tool action claim failed' })
+            expect(calls.filter((call) => call.url.endsWith('/claim'))).toHaveLength(1)
+        })
+
+        test('a failed claim request fails closed, while Stop during a claim resolves canceled', async () => {
+            for (const abort of [false, true]) {
+                const controller = new AbortController()
+                const { fetchImpl } = fakeFetch(({ url }) => {
+                    if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                    if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(actionJournal))
+                    if (url === '/api/model-jobs/job-1/claim') {
+                        if (abort) {
+                            controller.abort()
+                            return json({ success: true, claimed: true })
+                        }
+                        throw new TypeError('Failed to fetch')
+                    }
+                    if (url === '/api/model-jobs/job-1/cancel') return json({ success: true })
+                    throw new Error(`unexpected ${url}`)
+                })
+                const job = new ServerBatchJob('job-1', 'vertex-gemini-deferred', {
+                    provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', fetchImpl,
+                    sleep: async () => {}, pollMs: 1,
+                    parseToolAction: () => ({ text: '', toolCalls, providerEcho: 'interaction-1', raw: null }),
+                })
+                const result = await job.waitForResponse({ signal: controller.signal })
+                expect(result).toEqual(abort
+                    ? { type: 'canceled', result: 'Deferred canceled' }
+                    : { type: 'fail', result: 'Gemini Deferred tool action claim failed' })
+            }
+        })
+    })
 })
 
 describe('createServerBatchJob', () => {

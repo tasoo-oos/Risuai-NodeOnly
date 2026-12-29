@@ -24,8 +24,10 @@ export const VERTEX_BATCH_OUTPUT_URI_KEY = 'batchOutputUri'
 const SHARED_REQUEST_TYPE_KEY = 'sharedRequestType'
 const BATCH_OPTION = { value: VERTEX_BATCH_SHARED_REQUEST_TYPE, label: 'Batch' } as const
 const DEFERRED_OPTION = { value: VERTEX_DEFERRED_SHARED_REQUEST_TYPE, label: 'Deferred' } as const
-const DEFERRED_WARNING = 'Deferred requires the global endpoint and Server-Side Requests for main text chat. Google stores the full request and response for 7 days. Google targets 95% of turns within 24 hours (not guaranteed).'
-const DEFERRED_WARNING_KO = 'Deferred는 글로벌 엔드포인트와 메인 텍스트 채팅의 서버 사이드 요청이 필요해요. Google은 전체 요청 및 응답을 7일 동안 보관하고, 요청의 95%를 24시간 안에 처리하는 것을 목표로 해요(보장되지 않아요).'
+const OLD_DEFERRED_WARNING = 'Deferred requires the global endpoint and Server-Side Requests for main text chat. Google stores the full request and response for 7 days. Google targets 95% of turns within 24 hours (not guaranteed).'
+const OLD_DEFERRED_WARNING_KO = 'Deferred는 글로벌 엔드포인트와 메인 텍스트 채팅의 서버 사이드 요청이 필요해요. Google은 전체 요청 및 응답을 7일 동안 보관하고, 요청의 95%를 24시간 안에 처리하는 것을 목표로 해요(보장되지 않아요).'
+const DEFERRED_WARNING = 'Deferred requires the global endpoint and Server-Side Requests. Auxiliary requests and the preset test wait for the result and are not restored into chat. Google stores the full request and response for 7 days and targets 95% of turns within 24 hours (not guaranteed). JSON mode without a schema requests an object; provide an explicit schema for arrays. Explicit prompt caching is not used. A proxy endpoint must be allowlisted by the server administrator. If tools are enabled and available, keep this tab open: the tool-enabled request cannot be restored and each tool round starts a new paid Deferred turn.'
+const DEFERRED_WARNING_KO = 'Deferred는 글로벌 엔드포인트와 서버 사이드 요청이 필요해요. 보조 모델 요청과 프리셋 테스트는 결과가 나올 때까지 기다리며 채팅에 복원되지 않아요. Google은 전체 요청과 응답을 7일 동안 보관하고 요청의 95%를 24시간 안에 처리하는 것을 목표로 해요(보장되지 않아요). 스키마 없는 JSON 모드는 객체를 요청하므로 배열에는 스키마를 지정하세요. 명시적 프롬프트 캐시는 사용하지 않아요. 프록시 엔드포인트는 서버 관리자가 허용해야 해요. 도구를 켰고 사용할 수 있는 도구가 있다면 이 탭을 열어 두세요. 도구를 쓰는 요청은 복원할 수 없으며, 각 도구 실행 라운드마다 비용이 발생하는 새 Deferred 요청을 보내요.'
 const DEFERRED_UNSUPPORTED = 'The selected model does not support Deferred. Choose a supported model or a different Shared Request Type.'
 const DEFERRED_UNSUPPORTED_KO = '선택한 모델은 Deferred를 지원하지 않아요. 지원되는 모델이나 다른 Shared Request Type을 선택하세요.'
 
@@ -68,8 +70,8 @@ export function withVertexBatchSchema(
         if (field?.key !== SHARED_REQUEST_TYPE_KEY || !Array.isArray(field.enum) || field.enum.length === 0) return field
         if (!mapsToSharedRequestType(field)) return field
         const options = [BATCH_OPTION, DEFERRED_OPTION].filter(({ value }) => !field.enum!.some((option) => option?.value === value))
-        const descriptionEn = typeof field.description === 'string' ? field.description : undefined
-        const ko = typeof field.descriptionI18n?.ko === 'string' ? field.descriptionI18n.ko : undefined
+        const descriptionEn = typeof field.description === 'string' ? field.description.replace(OLD_DEFERRED_WARNING, '').trim() : undefined
+        const ko = typeof field.descriptionI18n?.ko === 'string' ? field.descriptionI18n.ko.replace(OLD_DEFERRED_WARNING_KO, '').trim() : undefined
         if (!options.length && descriptionEn?.includes(DEFERRED_WARNING) && ko?.includes(DEFERRED_WARNING_KO)) return field
         changed = true
         const description = descriptionEn?.includes(DEFERRED_WARNING)

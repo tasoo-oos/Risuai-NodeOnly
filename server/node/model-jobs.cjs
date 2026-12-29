@@ -36,6 +36,7 @@ const {
     VERTEX_DEFERRED_TIMEOUT_MS,
     validateDeferredPayload,
     validateDeferredResume,
+    bindDeferredContinuation,
     createVertexDeferredAdapter,
 } = require('./deferred-jobs.cjs');
 
@@ -400,10 +401,9 @@ function createModelJobs(opts = {}) {
     //
     // `kind`: 'main' = a chat generation. Its journal decodes to a chat message,
     // so it participates in boot recovery and the per-chat single-job guard.
-    // 'aux' = a pipeline side request (translate / memory summarization / …)
-    // riding the job transport ONLY for its reconnectable stream: relay-only,
-    // excluded from recovery lists (its journal is NOT a chat message) and from
-    // the per-chat guard (aux runs sequentially within a send anyway).
+    // 'aux' = a pipeline side request (translate / memory summarization / …).
+    // Excluded from chat recovery lists and the per-chat guard: its journal
+    // is for the calling pipeline, not a chat message.
     db.exec(`
         CREATE TABLE IF NOT EXISTS model_jobs (
             id TEXT PRIMARY KEY,
@@ -525,10 +525,11 @@ function createModelJobs(opts = {}) {
             kind, streaming, input_tokens, output_tokens, max_context, escape_output, is_continue, status, created_at,
             job_type, batch_provider, batch_state, batch_message, batch_meta, batch_credential,
             batch_cancel_requested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'main', 0, ?, ?, ?, ?, ?, 'running', ?, 'batch', ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'running', ?, 'batch', ?, ?, ?, ?, ?, ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
     const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
+    const stmtAuxBatchForGeneration = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND generation_id = ? AND kind = 'aux' AND job_type = 'batch' LIMIT 1`);
     const stmtSetUpstream = db.prepare(`UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ?`);
     const stmtFinalize = db.prepare(`UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ? WHERE id = ?`);
     // The whole terminal transition is ONE statement: status, meta (final
@@ -545,7 +546,18 @@ function createModelJobs(opts = {}) {
     const stmtSetBatchState = db.prepare(`UPDATE model_jobs SET batch_state = ?, batch_message = ? WHERE id = ?`);
     const stmtSetBatchMeta = db.prepare(`UPDATE model_jobs SET batch_meta = ? WHERE id = ?`);
     const stmtSetBatchCancel = db.prepare(`UPDATE model_jobs SET batch_cancel_requested_at = COALESCE(batch_cancel_requested_at, ?) WHERE id = ?`);
-    const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1 WHERE id = ? AND claimed = 0`);
+    // A requires_action journal is an intermediate tool step, not a final chat
+    // answer: it must not keep a chat's archive guard alive or crowd out
+    // recoverable finals during retention.
+    const toolActionSql = `(job_type = 'batch' AND batch_provider = '${VERTEX_DEFERRED}' AND batch_meta IS NOT NULL
+        AND CASE WHEN json_valid(batch_meta) THEN json_extract(batch_meta, '$.tool.action') IS NOT NULL ELSE 0 END)`;
+    // Claiming a Deferred tool action authorizes side effects, so the CAS must
+    // also refuse a row that Stop/cancel closed after the client's GET. The
+    // predicate lives in the same statement so cancel cannot interleave. Normal
+    // final-answer claims keep their original cleanup behavior.
+    const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1
+        WHERE id = ? AND claimed = 0
+            AND (NOT ${toolActionSql} OR (status = 'done' AND batch_cancel_requested_at IS NULL))`);
     const stmtDelete = db.prepare(`DELETE FROM model_jobs WHERE id = ?`);
     // Recovery views are MAIN-only: an aux journal is not a chat message, so
     // recovering it would insert garbage into a chat (the failure mode the
@@ -553,7 +565,7 @@ function createModelJobs(opts = {}) {
     const stmtListActive = db.prepare(`SELECT * FROM model_jobs WHERE status = 'running' AND kind = 'main' ORDER BY created_at DESC`);
     // Batch jobs resume after a restart: the provider keeps running and the
     // credential is stored for exactly this reason.
-    const stmtListActiveBatch = db.prepare(`SELECT * FROM model_jobs WHERE status = 'running' AND kind = 'main' AND job_type = 'batch' ORDER BY created_at ASC`);
+    const stmtListActiveBatch = db.prepare(`SELECT * FROM model_jobs WHERE status = 'running' AND job_type = 'batch' ORDER BY created_at ASC`);
     // Oldest first: recovery appends each job's message to the chat in the order
     // returned, so newest-first would insert a later reply above an earlier one
     // when more than one unclaimed job piled up for the same chat.
@@ -576,26 +588,30 @@ function createModelJobs(opts = {}) {
     // and reports 'failed'; the user stopped it), so it gets no priority.
     const stmtTerminalOverflow = db.prepare(`
         SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted')
-        ORDER BY (CASE WHEN claimed = 0 AND kind = 'main' AND status != 'aborted' THEN 0 ELSE 1 END) ASC, ended_at DESC
+        ORDER BY (CASE WHEN claimed = 0 AND kind = 'main' AND status != 'aborted' AND NOT ${toolActionSql} THEN 0 ELSE 1 END) ASC, ended_at DESC
         LIMIT -1 OFFSET ?
     `);
     // Age expiry only spares unclaimed MAIN rows — a response no client has
     // recovered yet (e.g. offline for a week) is kept until the overflow cap
     // evicts it. Claimed rows, aux jobs and aborted jobs expire by age.
     const stmtTerminalExpired = db.prepare(`
-        SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted') AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?
+        SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted')
+            AND (claimed = 1 OR kind = 'aux' OR status = 'aborted' OR ${toolActionSql}) AND ended_at < ?
     `);
     const stmtPendingUpsert = db.prepare(`
         INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?, ?, ?)
         ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at
     `);
+    const stmtDeferredMainForGeneration = db.prepare(`SELECT 1 FROM model_jobs
+        WHERE chat_id = ? AND generation_id = ? AND kind = 'main' AND job_type = 'batch' AND batch_provider = ?
+        LIMIT 1`);
     // Keep in sync with the active and unclaimed lists. Only main jobs
     // can be recovered into a chat.
     const stmtPendingForArchive = db.prepare(`
         SELECT 1 FROM pending_sends WHERE chat_id = ?
         UNION ALL
         SELECT 1 FROM model_jobs WHERE chat_id = ? AND kind = 'main'
-            AND (status = 'running' OR (status IN ('done', 'failed') AND claimed = 0))
+            AND (status = 'running' OR (status IN ('done', 'failed') AND claimed = 0 AND NOT ${toolActionSql}))
         LIMIT 1
     `);
     const stmtPendingDelete = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ?`);
@@ -691,6 +707,8 @@ function createModelJobs(opts = {}) {
             batchMessage: row.batch_message ?? undefined,
             batchCancelRequested: row.batch_cancel_requested_at != null,
             batchDeadlineAt: batchMeta?.deadlineAt,
+            extractJson: row.batch_provider === VERTEX_DEFERRED && row.kind === 'main' ? batchMeta?.extractJson : undefined,
+            requiresAction: row.batch_provider === VERTEX_DEFERRED && batchMeta?.tool?.action !== undefined ? true : undefined,
             // Log summaries are non-secret: submit carries the provider's
             // acknowledgement/status, result carries only the URL/status the
             // answer was read from (the body lives in the journal).
@@ -735,9 +753,16 @@ function createModelJobs(opts = {}) {
     function registerPendingSend(arg) {
         const chatId = typeof arg?.chatId === 'string' ? arg.chatId : '';
         if (!chatId) return { error: 'chatId is required', httpStatus: 400 };
+        const generationId = typeof arg.generationId === 'string' ? arg.generationId : null;
+        // A main Deferred job for this exact generation already owns the send.
+        // A late register (e.g. a raced retry from another tab) must not
+        // recreate the tombstone that the main submit cleared.
+        if (generationId && stmtDeferredMainForGeneration.get(chatId, generationId, VERTEX_DEFERRED)) {
+            return { success: true };
+        }
         stmtPendingUpsert.run(
             chatId,
-            typeof arg.generationId === 'string' ? arg.generationId : null,
+            generationId,
             Date.now()
         );
         return { success: true };
@@ -934,7 +959,7 @@ function createModelJobs(opts = {}) {
         stmtSetBatchState.run(state, message ?? null, jobId);
     }
 
-    function createBatchAdapter(row, meta, credential, submitPayload) {
+    function createBatchAdapter(row, meta, credential, submitPayload, continuation) {
         if (row.batch_provider === 'anthropic') {
             return createAnthropicBatchAdapter({
                 batchUrl: meta.batchUrl,
@@ -960,11 +985,14 @@ function createModelJobs(opts = {}) {
                     if (typeof meta.customId !== 'string' || !CUSTOM_ID_RE.test(meta.customId)) {
                         throw new Error('Invalid batch custom id');
                     }
-                    validateDeferredResume(row, meta);
+                    validateDeferredResume(row, meta, credential.serviceAccountJson);
                 }
                 return createVertexDeferredAdapter({
                     jobsUrl: meta.jobsUrl,
+                    quotaProject: meta.quotaProject,
                     body: submitPayload?.body,
+                    tool: meta.tool,
+                    previousInteractionId: continuation?.interactionId,
                     initialPollMs: opts.batchPollMs !== undefined ? batchPollMs : undefined,
                     ...tokenProvider,
                     fetchImpl,
@@ -1274,6 +1302,7 @@ function createModelJobs(opts = {}) {
                 if (result.kind === 'success') {
                     const body = Buffer.from(result.body, 'utf-8');
                     fs.writeFileSync(journalPath(jobId), body);
+                    if (meta.tool && result.action) meta.tool.action = result.action;
                     finalizeBatch(jobId, 'done', null, {
                         meta,
                         bytes: body.length,
@@ -1333,6 +1362,23 @@ function createModelJobs(opts = {}) {
         });
     }
 
+    // Reserve the continuation and consume its previous action together. A
+    // failed local insert rolls both back; a lost create response never can.
+    const insertBatchJob = db.transaction((args, meta, continuation, chatId, model, kind, generationId) => {
+        if (continuation) {
+            const previousRow = stmtGet.get(continuation.jobId);
+            let consumed;
+            try {
+                consumed = bindDeferredContinuation(previousRow, readBatchMeta(previousRow), meta, continuation,
+                    chatId, model, kind, generationId);
+            } catch {
+                throw new BatchRequestError('Previous Gemini Deferred tool action is unavailable or does not match this continuation', { status: 409 });
+            }
+            writeBatchMeta(continuation.jobId, consumed);
+        }
+        stmtInsertBatch.run(...args);
+    });
+
     // Validate, insert the row, submit to the provider and start the poll loop.
     // Submission is synchronous so the caller learns whether the batch was
     // accepted in the same request (and can log the provider acknowledgement);
@@ -1344,24 +1390,37 @@ function createModelJobs(opts = {}) {
         if (provider !== 'anthropic' && provider !== 'vertex-gemini' && provider !== VERTEX_DEFERRED) {
             return invalidArg('Unsupported batch provider');
         }
+        const kind = arg.kind === undefined ? 'main' : arg.kind;
+        if (kind !== 'main' && kind !== 'aux') return invalidArg('Invalid batch job kind');
+        if (provider !== VERTEX_DEFERRED && (arg.toolUse !== undefined || arg.previousJobId !== undefined)) {
+            return invalidArg('Only Gemini Deferred supports tool jobs');
+        }
+        const generationId = typeof arg.generationId === 'string' ? arg.generationId : null;
+        if (kind === 'aux') {
+            if (provider !== VERTEX_DEFERRED) return invalidArg('Only Gemini Deferred supports auxiliary batch jobs');
+            if (!generationId || !CUSTOM_ID_RE.test(generationId)) return invalidArg('Invalid auxiliary batch generation id');
+        }
+        if (kind === 'main' && arg.toolUse === true && (!generationId || !CUSTOM_ID_RE.test(generationId))) {
+            return invalidArg('Invalid main tool batch generation id');
+        }
         const customId = typeof arg.customId === 'string' ? arg.customId : '';
         if (!CUSTOM_ID_RE.test(customId)) return invalidArg('Invalid batch custom id');
         let validated;
         try {
             if (provider === 'anthropic') validated = validateAnthropicBatchPayload(arg, customId);
             else if (provider === 'vertex-gemini') validated = validateVertexBatchPayload(arg, customId);
-            else validated = validateDeferredPayload(arg);
+            else validated = validateDeferredPayload(arg, kind);
         } catch (error) {
             return invalidArg(error instanceof Error ? error.message : String(error));
         }
 
-        const running = stmtRunningForChat.get(chatId);
-        if (running) {
+        const existing = kind === 'main' ? stmtRunningForChat.get(chatId) : stmtAuxBatchForGeneration.get(chatId, generationId);
+        if (existing) {
             return {
-                error: 'A job is already running for this chat',
+                error: kind === 'main' ? 'A job is already running for this chat' : 'A job already exists for this auxiliary generation',
                 httpStatus: 409,
-                jobId: running.id,
-                generationId: running.generation_id,
+                jobId: existing.id,
+                generationId: existing.generation_id,
             };
         }
 
@@ -1391,14 +1450,15 @@ function createModelJobs(opts = {}) {
         }
 
         try {
-            stmtInsertBatch.run(
+            insertBatchJob.immediate([
                 jobId,
                 chatId,
-                typeof arg.generationId === 'string' ? arg.generationId : null,
+                generationId,
                 validated.adapterKind,
                 typeof arg.model === 'string' ? arg.model.slice(0, 128) : null,
                 typeof arg.modelLabel === 'string' ? arg.modelLabel.slice(0, 128) : null,
                 validated.targetOrigin,
+                kind,
                 Number.isFinite(arg.inputTokens) ? Math.max(0, Math.round(arg.inputTokens)) : null,
                 Number.isFinite(arg.outputTokens) ? Math.max(0, Math.round(arg.outputTokens)) : null,
                 Number.isFinite(arg.maxContext) ? Math.max(0, Math.round(arg.maxContext)) : null,
@@ -1411,9 +1471,10 @@ function createModelJobs(opts = {}) {
                 JSON.stringify(meta),
                 JSON.stringify(credential),
                 null,
-            );
+            ], meta, validated.continuation, chatId, arg.model, kind, generationId);
         } catch (error) {
             try { fs.unlinkSync(journalPath(jobId)); } catch { /* already gone */ }
+            if (error instanceof BatchRequestError && error.status === 409) return { error: error.message, httpStatus: 409 };
             return {
                 error: `Could not record the batch job: ${error instanceof Error ? error.message : String(error)}`,
                 httpStatus: 500,
@@ -1424,12 +1485,12 @@ function createModelJobs(opts = {}) {
         // the resumable-send tombstone here is what prevents the 3-minute
         // auto-resend from starting a second billed batch after a cancel or a
         // toast-only failure.
-        stmtPendingDelete.run(chatId);
+        if (kind === 'main') stmtPendingDelete.run(chatId);
 
         const row = stmtGet.get(jobId);
         let adapter;
         try {
-            adapter = createBatchAdapter(row, meta, credential, validated.submitPayload);
+            adapter = createBatchAdapter(row, meta, credential, validated.submitPayload, validated.continuation);
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             finalizeBatch(jobId, 'failed', message, { meta, claimed: true });
@@ -1478,11 +1539,14 @@ function createModelJobs(opts = {}) {
         if (!row) return { error: 'Job not found', httpStatus: 404 };
         if (row.job_type !== 'batch') return { error: 'Not a batch job', httpStatus: 400 };
         if (row.status !== 'running') {
+            // The live tool caller claims the action journal before execution.
+            // Stop must still close an unconsumed action to any follow-up POST.
+            const tool = row.batch_provider === VERTEX_DEFERRED ? readBatchMeta(row).tool : null;
             // The provider finished just before Stop arrived. Nobody has
             // collected the answer yet, so record the cancel on the row: every
             // observer (another tab's poller, boot recovery) then discards it
             // instead of slotting an answer the user stopped.
-            if (!row.claimed && (row.status === 'done' || row.status === 'failed')) {
+            if ((!row.claimed || (tool?.action && !tool.consumed)) && (row.status === 'done' || row.status === 'failed')) {
                 stmtSetBatchCancel.run(now(), jobId);
             }
             return { success: true, status: row.status };
@@ -1530,6 +1594,14 @@ function createModelJobs(opts = {}) {
             }
             let adapter;
             try {
+                if (row.kind !== 'main' && (row.kind !== 'aux' || row.batch_provider !== VERTEX_DEFERRED
+                    || typeof row.generation_id !== 'string' || !CUSTOM_ID_RE.test(row.generation_id))) {
+                    throw new Error('Invalid stored batch job kind or auxiliary generation id');
+                }
+                if (row.kind === 'main' && meta.tool !== undefined
+                    && (typeof row.generation_id !== 'string' || !CUSTOM_ID_RE.test(row.generation_id))) {
+                    throw new Error('Invalid stored main tool generation id');
+                }
                 adapter = createBatchAdapter(row, meta, credential);
             } catch (error) {
                 finalizeBatch(row.id, 'failed', error instanceof Error ? error.message : String(error), {
@@ -1747,6 +1819,9 @@ function createModelJobs(opts = {}) {
                     provider: req.body?.provider,
                     chatId: req.body?.chatId,
                     generationId: req.body?.generationId,
+                    kind: req.body?.kind,
+                    toolUse: req.body?.toolUse,
+                    previousJobId: req.body?.previousJobId,
                     adapterKind: req.body?.adapterKind,
                     model: req.body?.model,
                     modelLabel: req.body?.modelLabel,
@@ -1755,6 +1830,7 @@ function createModelJobs(opts = {}) {
                     maxContext: req.body?.maxContext,
                     escapeOutput: req.body?.escapeOutput,
                     isContinue: req.body?.isContinue,
+                    extractJson: req.body?.extractJson,
                     timeoutMs: req.body?.timeoutMs,
                     customId: req.body?.customId,
                     batchUrl: req.body?.batchUrl,

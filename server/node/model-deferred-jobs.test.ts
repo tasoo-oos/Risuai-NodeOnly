@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import crypto from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
+import express from 'express'
 import modelJobs from './model-jobs.cjs'
 import deferredJobs from './deferred-jobs.cjs'
 
@@ -15,6 +17,8 @@ const URL = 'https://aiplatform.googleapis.com/v1/projects/deferred-test/locatio
 const ID = 'v1_shortOpaqueId'
 const GET = `${URL}/${ID}`
 const CANCEL = `${GET}/cancel`
+const PROXY_BASE = 'https://proxy.example/vertex/v1'
+const PROXY_JOBS = `${PROXY_BASE}/projects/deferred-test/locations/global/interactions`
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const { privateKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
@@ -33,6 +37,22 @@ const body = () => ({
 const args = (extra: Record<string, unknown> = {}) => ({
     provider: PROVIDER, adapterKind: PROVIDER, model: MODEL, jobsUrl: URL, customId: 'custom-id',
     serviceAccountJson: credential, body: body(), chatId: 'chat', generationId: 'gen', ...extra,
+})
+const tools = [{ type: 'function', name: 'read_weather', description: 'private-tool-description',
+    parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }]
+const call = (id = 'private_call_id') => ({ type: 'function_call', name: 'read_weather', id, arguments: { city: 'private-call-city' } })
+const toolResult = (callId = call().id) => ({ type: 'function_result', call_id: callId, name: 'read_weather', result: [text('private-tool-result')] })
+const toolBody = () => ({ ...body(), tools })
+const toolArgs = (extra: Record<string, unknown> = {}) => args({ kind: 'aux', toolUse: true, body: toolBody(), ...extra })
+const continueBody = (input = [toolResult()]) => ({ ...toolBody(), system_instruction: undefined, input, previous_interaction_id: ID })
+const continueArgs = (previousJobId: string, extra: Record<string, unknown> = {}) => toolArgs({
+    generationId: 'next-turn', previousJobId, body: continueBody(), ...extra,
+})
+const mainToolArgs = (extra: Record<string, unknown> = {}) => args({
+    kind: 'main', toolUse: true, chatId: 'main-chat', generationId: 'main-gen', body: toolBody(), ...extra,
+})
+const mainContinueArgs = (previousJobId: string, extra: Record<string, unknown> = {}) => mainToolArgs({
+    previousJobId, body: continueBody(), ...extra,
 })
 const json = (value: unknown, status = 200, headers = {}) => Response.json(value, { status, headers })
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -56,7 +76,10 @@ function google(handlers: Record<string, ResponseFactory>) {
 
 describe('durable Gemini Deferred interactions', () => {
     const cleanup: (() => void)[] = []
-    afterEach(() => { while (cleanup.length) cleanup.pop()?.() })
+    afterEach(() => {
+        while (cleanup.length) cleanup.pop()?.()
+        vi.unstubAllEnvs()
+    })
 
     function saveDir() {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-deferred-'))
@@ -215,6 +238,639 @@ describe('durable Gemini Deferred interactions', () => {
         expect(fs.readdirSync(path.join(dir, 'model-jobs'))).toEqual([])
     })
 
+    it('forwards structured JSON and typed inline media and retains only the main extraction selector', async () => {
+        const dir = saveDir()
+        const media = (type: string, mime_type: string, data = 'c29tZS1tZWRpYQ==') => ({ type, mime_type, data })
+        const input = [user('describe attachments'), {
+            type: 'user_input', content: [text('return an answer'), media('image', 'image/png'), media('audio', 'audio/mpeg'),
+                media('video', 'video/mp4', 'c29tZQ'), media('document', 'application/pdf')],
+        }]
+        const format = { type: 'text', mime_type: 'application/json', schema: {
+            type: 'object', properties: { result: { type: 'object', properties: {
+                answer: { type: ['string', 'null'], description: 'private schema prompt' },
+            } } }, required: ['result'], additionalProperties: false,
+        } }
+        const { fetchImpl, calls } = google({ [GET]: () => json({ status: 'completed', steps: [...input, answer('{"result":{"answer":"ok"}}')] }) })
+        const jobs = store(dir, fetchImpl)
+        const submitted = await jobs.createBatchJob(args({ body: { ...body(), input, response_format: format }, extractJson: 'result.answer' }))
+        const job = await terminal(jobs, submitted.jobId)
+        expect(job).toMatchObject({ kind: 'main', status: 'done', extractJson: 'result.answer' })
+        expect(jobs.listJobs('unclaimed')[0].extractJson).toBe('result.answer')
+        const upstream = JSON.parse(calls[1].init?.body as string)
+        expect(upstream).toMatchObject({ input, response_format: format })
+        expect(upstream).not.toHaveProperty('extractJson')
+        expect(JSON.parse(fs.readFileSync(jobs.journalPath(job.id), 'utf8'))).toEqual({ status: 'completed', steps: [answer('{"result":{"answer":"ok"}}')] })
+        expect(JSON.stringify(dbRow(dir, job.id))).not.toMatch(/private schema prompt|c29t|describe attachments/)
+    })
+
+    it('rejects unsupported or malformed media and schemas with field paths, not values', async () => {
+        const { fetchImpl, calls } = google({})
+        const jobs = store(saveDir(), fetchImpl)
+        const inline = { type: 'image', mime_type: 'image/jpeg', data: 'aGk=' }
+        const withMedia = (part: Record<string, unknown>) => ({ ...body(), input: [{ type: 'user_input', content: [part] }] })
+        const withFormat = (format: Record<string, unknown>) => ({ ...body(), response_format: format })
+        const format = { type: 'text', mime_type: 'application/json', schema: { type: 'object' } }
+        const cases: [unknown, string][] = [
+            [withMedia({ ...inline, uri: 'https://private.invalid' }), 'body.input[0].content[0].uri'],
+            [withMedia({ ...inline, mime_type: 'audio/private' }), 'body.input[0].content[0].mime_type'],
+            [withMedia({ ...inline, data: 'private:invalid!' }), 'body.input[0].content[0].data'],
+            [withMedia({ ...inline, data: 'a===' }), 'body.input[0].content[0].data'],
+            [withMedia({ ...inline, type: 'private_unknown' }), 'body.input[0].content[0].type'],
+            [{ ...body(), input: [{ type: 'model_output', content: [inline] }, user('next')] }, 'body.input[0].content[0].type'],
+            [withFormat({ ...format, mime_type: 'text/private' }), 'body.response_format.mime_type'],
+            [withFormat({ ...format, schema: undefined }), 'body.response_format.schema'],
+            [withFormat({ ...format, schema: { description: 'private no shape' } }), 'body.response_format.schema'],
+            [withFormat({ ...format, schema: { type: 'array', items: 'private-invalid' } }), 'body.response_format.schema.items'],
+            [withFormat({ ...format, schema: { type: 'object', properties: { hidden: { $ref: 'https://private.invalid' } } } }),
+                'body.response_format.schema.properties[*].$ref'],
+            [{ ...body(), previous_interaction_id: 'private-continuation' }, 'body.previous_interaction_id'],
+            [{ ...body(), generation_config: { thinking_budget: 'private-value' } }, 'body.generation_config.thinking_budget'],
+        ]
+        for (const [body, field] of cases) {
+            const result = await jobs.createBatchJob(args({ body }))
+            expect(result).toMatchObject({ httpStatus: 400 })
+            expect(result.error).toContain(field)
+            expect(result.error).not.toContain('private')
+        }
+        for (const extra of [{ extractJson: '' }, { extractJson: 'x'.repeat(1025) }, { kind: 'aux', extractJson: 'result' }]) {
+            expect(await jobs.createBatchJob(args(extra))).toMatchObject({ httpStatus: 400, error: expect.stringContaining('extractJson') })
+        }
+        expect(calls).toEqual([])
+    })
+
+    it('isolates aux identity from main discovery, the main send guard, and cleanup', async () => {
+        const dir = saveDir()
+        const [auxId, mainId, secondAuxId] = ['v1_aux', 'v1_main', 'v1_aux_second']
+        const ids = [auxId, mainId, secondAuxId]
+        const { fetchImpl, calls } = google({
+            [URL]: () => json({ id: ids.shift(), status: 'queued' }),
+            [`${URL}/${auxId}`]: () => new Promise<Response>(() => {}),
+            [`${URL}/${auxId}/cancel`]: () => json({ status: 'cancelled' }),
+            [`${URL}/${mainId}`]: () => new Promise<Response>(() => {}),
+            [`${URL}/${secondAuxId}`]: () => json({ status: 'completed', steps: [answer('aux result')] }),
+        })
+        const jobs = store(dir, fetchImpl)
+        jobs.registerPendingSend({ chatId: 'chat', generationId: 'gen-main' })
+        const first = await jobs.createBatchJob(args({ kind: 'aux', generationId: 'gen-aux' }))
+        expect(jobs.getJob(first.jobId)).toMatchObject({ kind: 'aux', status: 'running', generationId: 'gen-aux' })
+        expect(jobs.listJobs('active')).toEqual([])
+        expect(jobs.listPendingSends()).toMatchObject([{ chatId: 'chat', generationId: 'gen-main' }])
+        const main = await jobs.createBatchJob(args({ generationId: 'gen-main' }))
+        expect(jobs.listPendingSends()).toEqual([])
+        expect(jobs.listJobs('active').map((job: { id: string }) => job.id)).toEqual([main.jobId])
+        expect(await jobs.createBatchJob(args({ kind: 'aux', generationId: 'gen-aux' }))).toMatchObject({ httpStatus: 409, jobId: first.jobId })
+        expect(await jobs.createBatchJob(args())).toMatchObject({ httpStatus: 409, jobId: main.jobId })
+        expect(await jobs.createBatchJob(args({ kind: 'aux', generationId: '' }))).toMatchObject({ httpStatus: 400 })
+        const second = await jobs.createBatchJob(args({ kind: 'aux', generationId: 'gen-other' }))
+        expect(await terminal(jobs, second.jobId)).toMatchObject({ kind: 'aux', status: 'done' })
+        expect(jobs.listJobs('unclaimed')).toEqual([])
+        expect(jobs.cancelBatchJob(first.jobId)).toMatchObject({ cancelling: true })
+        expect(await terminal(jobs, first.jobId)).toMatchObject({ kind: 'aux', status: 'aborted' })
+        expect(dbRow(dir, first.jobId).batch_credential).toBeNull()
+        expect(dbRow(dir, second.jobId).batch_credential).toBeNull()
+        expect(calls.filter(({ url }) => url === URL)).toHaveLength(3)
+
+        const db = new Database(path.join(dir, 'model-jobs.db'))
+        try { db.prepare('UPDATE model_jobs SET ended_at = 1 WHERE id = ?').run(second.jobId) } finally { db.close() }
+        jobs.cleanupTerminalJobs()
+        expect(jobs.getJob(second.jobId)).toBeNull()
+        expect(fs.existsSync(jobs.journalPath(second.jobId))).toBe(false)
+        expect(jobs.getJob(main.jobId).status).toBe('running')
+    })
+
+    it('preserves aux kind through the authenticated create, discovery and cancel routes', async () => {
+        const { fetchImpl } = google({
+            [GET]: () => new Promise<Response>(() => {}), [CANCEL]: () => json({ status: 'cancelled' }),
+        })
+        const jobs = store(saveDir(), fetchImpl)
+        const app = express()
+        app.use(express.json())
+        jobs.registerRoutes(app, { auth: async (req: express.Request, res: express.Response) => {
+            if (req.headers['risu-auth'] === 'test-auth') return true
+            res.sendStatus(403)
+            return false
+        } })
+        const server = app.listen(0, '127.0.0.1')
+        try {
+            await once(server, 'listening')
+            const { port } = server.address() as { port: number }
+            const endpoint = `http://127.0.0.1:${port}/api/model-jobs`
+            const headers = { 'risu-auth': 'test-auth', 'content-type': 'application/json' }
+            const create = await fetch(`${endpoint}/batch`, { method: 'POST', headers,
+                body: JSON.stringify(args({ kind: 'aux', generationId: 'gen-aux-http' })) })
+            expect(create.ok).toBe(true)
+            const { jobId } = await create.json()
+            const list = await fetch(`${endpoint}?active=1`, { headers })
+            expect(await list.json()).toEqual({ jobs: [] })
+            const get = await fetch(`${endpoint}/${jobId}`, { headers })
+            expect(await get.json()).toMatchObject({ kind: 'aux', generationId: 'gen-aux-http', status: 'running' })
+            const cancel = await fetch(`${endpoint}/${jobId}/cancel`, { method: 'POST', headers })
+            expect(await cancel.json()).toMatchObject({ cancelling: true })
+            expect(await terminal(jobs, jobId)).toMatchObject({ kind: 'aux', status: 'aborted' })
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+    })
+
+    it('never accepts an untrusted or ambiguously spelled Deferred endpoint or header override', async () => {
+        vi.stubEnv('VERTEX_DEFERRED_TRUSTED_BASES', ` ${PROXY_BASE},http://insecure.example/vertex/v1,https://wrong.example/vertex/v2 `)
+        const { fetchImpl, calls } = google({})
+        const jobs = store(saveDir(), fetchImpl)
+        const invalidUrls = [
+            PROXY_JOBS.replace('proxy.example', 'notproxy.example'), PROXY_JOBS.replace('proxy.example', 'proxy.example.evil.test'),
+            PROXY_JOBS.replace('proxy.example', 'proxy.example:443'), PROXY_JOBS.replace('proxy.example', 'PROXY.EXAMPLE'),
+            PROXY_JOBS.replace('proxy.example', 'proxy.example.'), PROXY_JOBS.replace('proxy.example', 'user@proxy.example'),
+            PROXY_JOBS.replace('/vertex/v1', '/vertex-other/v1'), PROXY_JOBS.replace('/vertex/v1', '/vertex/v1/sibling/v1'),
+            PROXY_JOBS.replace('/vertex/v1', '/vertex/%2e/v1'), PROXY_JOBS.replace('/vertex/v1', '/vertex/../vertex/v1'),
+            PROXY_JOBS.replace('/vertex/v1', '/vertex\\v1'), PROXY_JOBS.replace('/vertex/v1', '/vertex//v1'),
+            PROXY_JOBS.replace('/global/', '/eu/'), PROXY_JOBS.replace('https://proxy.example', 'http://insecure.example'),
+            PROXY_JOBS.replace(PROXY_BASE, 'https://wrong.example/vertex/v2'), `${PROXY_JOBS}?`, `${PROXY_JOBS}#`,
+            `${PROXY_JOBS}\n`, `${PROXY_JOBS}/`,
+        ]
+        for (const jobsUrl of invalidUrls) expect(await jobs.createBatchJob(args({ jobsUrl }))).toMatchObject({ httpStatus: 400 })
+        for (const headers of [{ Authorization: 'private-token' }, { 'x-goog-request-params': 'private-route' },
+            { 'x-goog-user-project': 'test-project\r\nX-Foo: private' }, { 'x-goog-user-project': ' 1234' }, null]) {
+            const outcome = await jobs.createBatchJob(args({ headers }))
+            expect(outcome).toMatchObject({ httpStatus: 400, error: expect.stringContaining('headers') })
+            expect(outcome.error).not.toContain('private')
+        }
+        expect(calls).toEqual([])
+    })
+
+    it('reattaches and cancels an aux job on the exact trusted proxy with a revalidated quota header', async () => {
+        vi.stubEnv('VERTEX_DEFERRED_TRUSTED_BASES', `https://another.example/v1, ${PROXY_BASE}`)
+        const dir = saveDir()
+        const poll = `${PROXY_JOBS}/${ID}`
+        const first = google({ [PROXY_JOBS]: () => json({ id: ID }), [poll]: () => new Promise<Response>(() => {}) })
+        const original = store(dir, first.fetchImpl)
+        const created = await original.createBatchJob(args({ kind: 'aux', jobsUrl: PROXY_JOBS, headers: { 'x-goog-user-project': 'quota-project' } }))
+        await waitUntil(() => first.calls.some(({ url }) => url === poll) ? true : undefined)
+        expect(original.listJobs('active')).toEqual([])
+        original.close()
+
+        const second = google({ [poll]: () => new Promise<Response>(() => {}), [`${poll}/cancel`]: () => json({ id: ID, status: 'cancelled' }) })
+        const resumed = store(dir, second.fetchImpl)
+        await waitUntil(() => second.calls.some(({ url }) => url === poll) ? true : undefined)
+        expect(resumed.cancelBatchJob(created.jobId)).toMatchObject({ cancelling: true })
+        expect(await terminal(resumed, created.jobId)).toMatchObject({ kind: 'aux', status: 'aborted', targetOrigin: PROXY_JOBS })
+        expect(second.calls.map(({ url }) => url)).toEqual([TOKEN_URL, poll, `${poll}/cancel`])
+        for (const { url, init } of [...first.calls, ...second.calls]) {
+            const headers = new Headers(init?.headers)
+            expect(headers.get('x-goog-user-project')).toBe(url === TOKEN_URL ? null : 'quota-project')
+            expect(init?.redirect).toBe('manual')
+        }
+        expect(dbRow(dir, created.jobId).batch_credential).toBeNull()
+        expect(JSON.stringify(resumed.getJob(created.jobId))).not.toMatch(/quota-project|private-bearer/)
+    })
+
+    it('fails a resumed job and clears its credential if proxy trust is revoked', async () => {
+        vi.stubEnv('VERTEX_DEFERRED_TRUSTED_BASES', PROXY_BASE)
+        const dir = saveDir()
+        const first = google({ [PROXY_JOBS]: () => json({ id: ID }), [`${PROXY_JOBS}/${ID}`]: () => new Promise<Response>(() => {}) })
+        const original = store(dir, first.fetchImpl)
+        const created = await original.createBatchJob(args({ jobsUrl: PROXY_JOBS }))
+        original.close()
+        vi.stubEnv('VERTEX_DEFERRED_TRUSTED_BASES', `${PROXY_BASE}-other`)
+        const second = google({})
+        const resumed = store(dir, second.fetchImpl)
+        expect(resumed.getJob(created.jobId)).toMatchObject({ status: 'failed', error: expect.stringContaining('admin-trusted HTTPS') })
+        expect(dbRow(dir, created.jobId).batch_credential).toBeNull()
+        expect(second.calls).toEqual([])
+    })
+
+    it('returns only valid explicit function actions, without posting again until the caller submits results', async () => {
+        const dir = saveDir()
+        const nextId = 'v1_followUp'
+        let creates = 0
+        const { fetchImpl, calls } = google({
+            [URL]: () => json({ id: creates++ === 0 ? ID : nextId }),
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [
+                user('old'), call('previous_call'), user('new'), answer('private-intermediate'),
+                { ...call(), signature: 'private-signature' },
+            ] }),
+            [`${URL}/${nextId}`]: () => json({ id: nextId, status: 'completed', steps: [
+                user('new'), call(), toolResult(), answer('the final answer'),
+            ] }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const created = await jobs.createBatchJob(toolArgs())
+        const actionJob = await terminal(jobs, created.jobId)
+        expect(actionJob).toMatchObject({ kind: 'aux', status: 'done' })
+        expect(jobs.listJobs('unclaimed')).toEqual([])
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
+        expect(JSON.parse(calls[1].init?.body as string)).toEqual(toolBody())
+        expect(JSON.parse(fs.readFileSync(jobs.journalPath(actionJob.id), 'utf8'))).toEqual({ status: 'requires_action', id: ID, steps: [call()] })
+        expect(jobs.claimJob(actionJob.id)).toMatchObject({ success: true, claimed: true })
+        expect(fs.existsSync(jobs.journalPath(actionJob.id))).toBe(true)
+        expect(dbRow(dir, actionJob.id).batch_credential).toBeNull()
+        expect(JSON.stringify(dbRow(dir, actionJob.id))).not.toMatch(/private_call_id|private-call-city|private-tool-description|private-signature|test@example/)
+        expect(JSON.stringify(actionJob)).not.toContain(ID)
+
+        const createdFollowup = await jobs.createBatchJob(continueArgs(actionJob.id))
+        const final = await terminal(jobs, createdFollowup.jobId)
+        expect(final.status).toBe('done')
+        expect(JSON.parse(fs.readFileSync(jobs.journalPath(final.id), 'utf8'))).toEqual({ status: 'completed', steps: [answer('the final answer')] })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET, TOKEN_URL, URL, `${URL}/${nextId}`])
+        expect(JSON.parse(calls[4].init?.body as string)).toEqual(JSON.parse(JSON.stringify(continueBody())))
+        expect(JSON.stringify(dbRow(dir, final.id))).not.toMatch(/private-tool-result|private_call_id/)
+        expect(await jobs.createBatchJob(continueArgs(actionJob.id, { generationId: 'replay' }))).toMatchObject({ httpStatus: 409 })
+        expect(creates).toBe(2)
+    })
+
+    it('requires explicit toolUse and refuses forged, altered, or partially matching continuation requests', async () => {
+        const dir = saveDir()
+        const { fetchImpl, calls } = google({
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call(), call('private_second_id')] }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const bad: [Record<string, unknown>, string][] = [
+            [toolArgs({ toolUse: false }), 'body.tools require explicit'],
+            [toolArgs({ body: { ...toolBody(), tools: [] } }), 'body.tools'],
+            [toolArgs({ body: { ...toolBody(), tools: [{ ...tools[0], type: 'google_search' }] } }), 'body.tools[0].type'],
+            [toolArgs({ body: { ...toolBody(), tools: [tools[0], tools[0]] } }), 'body.tools[1].name'],
+            [toolArgs({ body: { ...toolBody(), tools: [{ ...tools[0], parameters: { type: 'array' } }] } }), 'body.tools[0].parameters'],
+            [toolArgs({ body: continueBody() }), 'previousJobId'],
+        ]
+        for (const [request, detail] of bad) {
+            expect(await jobs.createBatchJob(request)).toMatchObject({ httpStatus: 400, error: expect.stringContaining(detail) })
+        }
+        expect(calls).toEqual([])
+        const created = await jobs.createBatchJob(toolArgs())
+        const actionJob = await terminal(jobs, created.jobId)
+        expect(jobs.claimJob(actionJob.id)).toMatchObject({ success: true, claimed: true })
+        const full = continueBody([toolResult(), toolResult('private_second_id')])
+        for (const extra of [
+            { previousJobId: '12345678-9101-4234-abcd-123456789012', body: full },
+            { chatId: 'different', body: full },
+            { body: { ...full, previous_interaction_id: 'private_wrong_interaction' } },
+            { body: full, headers: { 'x-goog-user-project': 'other-project' } },
+            { body: { ...body(), tools: [{ ...tools[0], description: 'changed' }], system_instruction: undefined,
+                input: full.input, previous_interaction_id: ID } },
+            { body: full, serviceAccountJson: JSON.stringify({ ...JSON.parse(credential), client_email: 'other@example.com' }) },
+            { body: continueBody([toolResult('private_wrong_call'), toolResult('private_second_id')]) },
+            { body: continueBody() },
+        ]) {
+            const result = await jobs.createBatchJob(continueArgs(actionJob.id, extra))
+            expect(result).toMatchObject({ httpStatus: 409 })
+            expect(result.error).not.toMatch(/private|other@example/)
+        }
+        expect(await jobs.createBatchJob(continueArgs(actionJob.id, { body: continueBody([toolResult(), toolResult()]) })))
+            .toMatchObject({ httpStatus: 400, error: expect.stringContaining('body.input[1].call_id') })
+        expect(await jobs.createBatchJob(continueArgs(actionJob.id, { body: { ...full, input: [user('private injection')] } })))
+            .toMatchObject({ httpStatus: 400, error: expect.stringContaining('body.input[0].content') })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
+        expect(JSON.parse(String(dbRow(dir, actionJob.id).batch_meta)).tool.consumed).toBeUndefined()
+    })
+
+    it('keeps a tool-enabled main chat on the main guard and rejects a duplicate main job', async () => {
+        const dir = saveDir()
+        const { fetchImpl, calls } = google({
+            [GET]: () => new Promise<Response>(() => {}),
+        })
+        const jobs = store(dir, fetchImpl)
+        const first = await jobs.createBatchJob(mainToolArgs())
+        expect(first).toMatchObject({ jobId: expect.any(String) })
+        expect(jobs.getJob(first.jobId)).toMatchObject({ kind: 'main', chatId: 'main-chat', generationId: 'main-gen', status: 'running' })
+        expect(jobs.listJobs('active').map((job: any) => job.id)).toContain(first.jobId)
+        expect(await jobs.createBatchJob(mainToolArgs({ generationId: 'other-gen' }))).toMatchObject({ httpStatus: 409 })
+        expect(await jobs.createBatchJob(args({ chatId: 'main-chat', generationId: 'plain-gen' }))).toMatchObject({ httpStatus: 409 })
+        expect(calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(1)
+    })
+
+    it('requires an exclusive claim and the shared main identity for tool continuations, and recovers a final main answer', async () => {
+        const dir = saveDir()
+        const nextId = 'v1_mainFollowUp'
+        let creates = 0
+        const { fetchImpl, calls } = google({
+            [URL]: () => json({ id: creates++ === 0 ? ID : nextId }),
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+            [`${URL}/${nextId}`]: () => json({
+                id: nextId, status: 'completed', steps: [call(), toolResult(), answer('the final main answer')],
+            }),
+        })
+        const jobs = store(dir, fetchImpl)
+        jobs.registerPendingSend({ chatId: 'main-chat', generationId: 'main-gen' })
+        const created = await jobs.createBatchJob(mainToolArgs())
+        const actionJob = await terminal(jobs, created.jobId)
+        expect(jobs.listPendingSends()).toEqual([])
+        expect(actionJob).toMatchObject({
+            kind: 'main', chatId: 'main-chat', generationId: 'main-gen', status: 'done',
+            claimed: false, requiresAction: true,
+        })
+        const listed = jobs.listJobs('unclaimed')
+        expect(listed.find((job: any) => job.id === actionJob.id)).toMatchObject({ requiresAction: true })
+        expect(JSON.stringify(listed)).not.toMatch(/private_call_id|private-call-city|private-tool-description|v1_shortOpaqueId/)
+        expect(jobs.hasPendingChatWork('main-chat')).toBe(false)
+
+        // No claim, wrong chat, or a different main generation cannot continue or bill again.
+        expect(await jobs.createBatchJob(mainContinueArgs(actionJob.id))).toMatchObject({ httpStatus: 409 })
+        expect(jobs.claimJob(actionJob.id)).toEqual({ success: true, claimed: true })
+        expect(jobs.claimJob(actionJob.id)).toEqual({ success: true, claimed: false })
+        expect(await jobs.createBatchJob(mainContinueArgs(actionJob.id, { chatId: 'other-chat' }))).toMatchObject({ httpStatus: 409 })
+        expect(await jobs.createBatchJob(mainContinueArgs(actionJob.id, { generationId: 'other-gen' }))).toMatchObject({ httpStatus: 409 })
+        expect(calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(1)
+
+        const submitted = await jobs.createBatchJob(mainContinueArgs(actionJob.id))
+        expect(submitted.error).toBeUndefined()
+        const finalJob = await terminal(jobs, submitted.jobId)
+        expect(finalJob).toMatchObject({
+            kind: 'main', chatId: 'main-chat', generationId: 'main-gen', status: 'done',
+        })
+        expect(finalJob.requiresAction).toBeUndefined()
+        const unclaimed = jobs.listJobs('unclaimed')
+        expect(unclaimed.map((job: any) => job.id)).toContain(finalJob.id)
+        expect(unclaimed.map((job: any) => job.id)).not.toContain(actionJob.id)
+        expect(JSON.parse(fs.readFileSync(jobs.journalPath(finalJob.id), 'utf8'))).toEqual({
+            status: 'completed', steps: [answer('the final main answer')],
+        })
+
+        // Consumed action cannot be replayed for a sibling/final continuation.
+        expect(await jobs.createBatchJob(mainContinueArgs(actionJob.id))).toMatchObject({ httpStatus: 409 })
+        expect(calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(2)
+    })
+
+    it('does not recreate a pending-send tombstone for an existing main Deferred generation', async () => {
+        const { fetchImpl } = google({ [GET]: () => new Promise<Response>(() => {}) })
+        const jobs = store(saveDir(), fetchImpl)
+        jobs.registerPendingSend({ chatId: 'main-chat', generationId: 'main-gen' })
+        const created = await jobs.createBatchJob(mainToolArgs())
+        expect(created.error).toBeUndefined()
+        expect(jobs.listPendingSends()).toEqual([])
+
+        // A late register for the same generation must not resurrect the
+        // tombstone the main submit cleared.
+        expect(jobs.registerPendingSend({ chatId: 'main-chat', generationId: 'main-gen' })).toEqual({ success: true })
+        expect(jobs.listPendingSends()).toEqual([])
+
+        // A different generation for the same chat still gets its own tombstone.
+        jobs.registerPendingSend({ chatId: 'main-chat', generationId: 'main-gen-next' })
+        expect(jobs.listPendingSends()).toMatchObject([
+            { chatId: 'main-chat', generationId: 'main-gen-next' },
+        ])
+    })
+
+    it('rejects a concurrent sibling main continuation before a second provider create', async () => {
+        const dir = saveDir()
+        const nextId = 'v1_mainSibling'
+        let creates = 0
+        const { fetchImpl, calls } = google({
+            [URL]: () => json({ id: creates++ === 0 ? ID : nextId }),
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+            [`${URL}/${nextId}`]: () => new Promise<Response>(() => {}),
+        })
+        const jobs = store(dir, fetchImpl)
+        const created = await jobs.createBatchJob(mainToolArgs())
+        const actionJob = await terminal(jobs, created.jobId)
+        expect(jobs.claimJob(actionJob.id)).toEqual({ success: true, claimed: true })
+        const results = await Promise.all([
+            jobs.createBatchJob(mainContinueArgs(actionJob.id)),
+            jobs.createBatchJob(mainContinueArgs(actionJob.id)),
+        ])
+        expect(results.filter((result: any) => result.httpStatus === 409)).toHaveLength(1)
+        expect(results.filter((result: any) => result.error === undefined && result.jobId)).toHaveLength(1)
+        expect(calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(2)
+    })
+
+    it('honors Stop on a claimed main tool action and rejects its continuation', async () => {
+        const { fetchImpl, calls } = google({
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+        })
+        const jobs = store(saveDir(), fetchImpl)
+        const created = await jobs.createBatchJob(mainToolArgs())
+        const actionJob = await terminal(jobs, created.jobId)
+        expect(jobs.claimJob(actionJob.id)).toEqual({ success: true, claimed: true })
+        expect(jobs.cancelBatchJob(actionJob.id)).toMatchObject({ success: true })
+        expect(jobs.getJob(actionJob.id)).toMatchObject({ batchCancelRequested: true, requiresAction: true })
+        expect(await jobs.createBatchJob(mainContinueArgs(actionJob.id))).toMatchObject({ httpStatus: 409 })
+        expect(calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(1)
+    })
+
+    it('refuses to claim a main tool action canceled between the client GET and POST /claim', async () => {
+        const dir = saveDir()
+        const { fetchImpl } = google({
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const app = express()
+        app.use(express.json())
+        jobs.registerRoutes(app, { auth: async (req: express.Request, res: express.Response) => {
+            if (req.headers['risu-auth'] === 'test-auth') return true
+            res.sendStatus(403)
+            return false
+        } })
+        const server = app.listen(0, '127.0.0.1')
+        try {
+            await once(server, 'listening')
+            const { port } = server.address() as { port: number }
+            const endpoint = `http://127.0.0.1:${port}/api/model-jobs`
+            const headers = { 'risu-auth': 'test-auth', 'content-type': 'application/json' }
+            const create = await fetch(`${endpoint}/batch`, {
+                method: 'POST', headers, body: JSON.stringify(mainToolArgs()),
+            })
+            expect(create.ok).toBe(true)
+            const { jobId } = await create.json()
+            const actionJob = await terminal(jobs, jobId)
+            expect(actionJob).toMatchObject({ status: 'done', requiresAction: true, claimed: false })
+            const get = await fetch(`${endpoint}/${jobId}`, { headers })
+            expect(await get.json()).toMatchObject({ status: 'done', requiresAction: true, batchCancelRequested: false })
+
+            // Another tab presses Stop after the live observer read the action.
+            const cancel = await fetch(`${endpoint}/${jobId}/cancel`, { method: 'POST', headers })
+            expect(await cancel.json()).toMatchObject({ success: true })
+            expect(jobs.getJob(jobId)).toMatchObject({ batchCancelRequested: true })
+
+            const claim = await fetch(`${endpoint}/${jobId}/claim`, { method: 'POST', headers })
+            expect(await claim.json()).toEqual({ success: true, claimed: false })
+            expect(jobs.getJob(jobId)).toMatchObject({ claimed: false, batchCancelRequested: true })
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+    })
+
+    it('resumes a main tool chain with its shared identity and claimed action', async () => {
+        const dir = saveDir()
+        const first = google({ [GET]: () => new Promise<Response>(() => {}) })
+        const original = store(dir, first.fetchImpl)
+        const created = await original.createBatchJob(mainToolArgs())
+        original.close()
+
+        const nextId = 'v1_mainResumeNext'
+        const second = google({
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+            [URL]: () => json({ id: nextId }),
+            [`${URL}/${nextId}`]: () => json({
+                id: nextId, status: 'completed', steps: [call(), toolResult(), answer('resumed main final')],
+            }),
+        })
+        const resumed = store(dir, second.fetchImpl)
+        const actionJob = await terminal(resumed, created.jobId)
+        expect(actionJob).toMatchObject({
+            kind: 'main', chatId: 'main-chat', generationId: 'main-gen', status: 'done', requiresAction: true,
+        })
+        expect(resumed.claimJob(actionJob.id)).toEqual({ success: true, claimed: true })
+        const next = await resumed.createBatchJob(mainContinueArgs(actionJob.id))
+        expect(next.error).toBeUndefined()
+        const finalJob = await terminal(resumed, next.jobId)
+        expect(finalJob).toMatchObject({ kind: 'main', chatId: 'main-chat', generationId: 'main-gen', status: 'done' })
+        expect(JSON.parse(fs.readFileSync(resumed.journalPath(finalJob.id), 'utf8'))).toEqual({
+            status: 'completed', steps: [answer('resumed main final')],
+        })
+        expect(second.calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(1)
+    })
+
+    it('accepts bounded JSON Schema keywords and draft metadata without evaluating patterns', async () => {
+        const dir = saveDir()
+        const { fetchImpl, calls } = google({
+            [GET]: () => json({ status: 'completed', steps: [answer('ok')] }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const schemaTool = {
+            type: 'function', name: 'complex_tool', description: 'd'.repeat(16384),
+            parameters: {
+                $schema: 'http://json-schema.org/draft-07/schema#',
+                $id: 'https://example.invalid/deferred-schema',
+                type: 'object',
+                properties: {
+                    city: { type: 'string', minLength: 1, maxLength: 64, pattern: '((', description: 'bounded' },
+                    count: { type: 'integer', minimum: 0, exclusiveMinimum: true, multipleOf: 1 },
+                    tags: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 4, uniqueItems: true },
+                    pair: { type: 'array', items: [{ type: 'string' }, { type: 'integer' }] },
+                    legacy: { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } },
+                        dependencies: { a: ['b'] } },
+                },
+                patternProperties: { '^x-': { type: 'string' } },
+                additionalProperties: false,
+                required: ['city'],
+                minProperties: 1,
+                maxProperties: 4,
+                examples: [{ city: 'x' }],
+                $comment: 'metadata only',
+                readOnly: false,
+                default: { city: 'x' },
+            },
+        }
+        const created = await jobs.createBatchJob(mainToolArgs({
+            chatId: 'schema-chat', generationId: 'schema-gen', body: { ...toolBody(), tools: [schemaTool] },
+        }))
+        expect(created.error).toBeUndefined()
+        const post = calls.find(({ url, init }) => url === URL && init?.method === 'POST')
+        expect(JSON.parse(String(post?.init?.body as string)).tools[0]).toEqual(schemaTool)
+        expect(await terminal(jobs, created.jobId)).toMatchObject({ status: 'done' })
+
+        const format = {
+            type: 'text', mime_type: 'application/json',
+            schema: {
+                $schema: 'https://json-schema.org/draft/2020-12/schema',
+                type: 'object',
+                properties: { s: { type: 'string', minLength: 1, pattern: '^[a-z]+$' } },
+                required: ['s'],
+            },
+        }
+        const formatted = await jobs.createBatchJob(args({
+            chatId: 'schema-chat-2', generationId: 'schema-gen-2',
+            body: { ...body(), response_format: format }, extractJson: 's',
+        }))
+        expect(formatted.error).toBeUndefined()
+        expect(await jobs.createBatchJob(mainToolArgs({
+            chatId: 'schema-chat-3', generationId: 'schema-gen-3',
+            body: { ...toolBody(), tools: [{ ...schemaTool, description: 'd'.repeat(16385) }] },
+        }))).toMatchObject({ httpStatus: 400, error: expect.stringContaining('description') })
+    })
+
+    it.each([
+        ['missing interaction id', undefined, [call()]],
+        ['mismatched interaction id', 'v1_private_interaction', [call()]],
+        ['unknown name', ID, [{ ...call(), name: 'private_name' }]],
+        ['invalid id', ID, [call('../private_call')]],
+        ['duplicate id', ID, [call(), call()]],
+        ['nonobject arguments', ID, [{ ...call(), arguments: 'private_arguments' }]],
+        ['unsafe argument keys', ID, [{ ...call(), arguments: JSON.parse('{"__proto__":{"private_args":true}}') }]],
+        ['too many calls', ID, Array.from({ length: 33 }, (_, i) => call(`private_call_${i}`))],
+        ['oversized arguments', ID, [{ ...call(), arguments: { long: '漢'.repeat(300_000) } }]],
+        ['unsupported call type', ID, [{ ...call(), type: 'mcp_server_tool_call' }]],
+        ['no calls', ID, [answer('private-no-action')]],
+    ])('rejects a provider tool action with %s, without leaking values', async (_label, id, steps) => {
+        const dir = saveDir()
+        const { fetchImpl, calls } = google({ [GET]: () => json({ id, status: 'requires_action', steps }) })
+        const jobs = store(dir, fetchImpl)
+        const created = await jobs.createBatchJob(toolArgs())
+        const job = await terminal(jobs, created.jobId)
+        expect(job.status).toBe('failed')
+        expect(job.error).not.toContain('private')
+        expect(JSON.stringify(dbRow(dir, job.id))).not.toContain('private')
+        expect(fs.statSync(jobs.journalPath(job.id)).size).toBe(0)
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
+    })
+
+    it('preserves action approval across restart but consumes it before an ambiguous follow-up create', async () => {
+        const dir = saveDir()
+        const first = google({ [GET]: () => new Promise<Response>(() => {}) })
+        const original = store(dir, first.fetchImpl)
+        const created = await original.createBatchJob(toolArgs())
+        original.close()
+
+        const second = google({
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+            [URL]: () => { throw new Error('private lost create response') },
+        })
+        const resumed = store(dir, second.fetchImpl)
+        const actionJob = await terminal(resumed, created.jobId)
+        expect(actionJob.status).toBe('done')
+        expect(second.calls.map(({ url }) => url)).toEqual([TOKEN_URL, GET])
+        resumed.claimJob(actionJob.id)
+        const [a, b] = await Promise.all([
+            resumed.createBatchJob(continueArgs(actionJob.id)),
+            resumed.createBatchJob(continueArgs(actionJob.id, { generationId: 'racer' })),
+        ])
+        expect([a.httpStatus, b.httpStatus].sort()).toEqual([409, 502])
+        expect(second.calls.map(({ url }) => url)).toEqual([TOKEN_URL, GET, TOKEN_URL, URL])
+        expect(resumed.getJob(actionJob.id)).toMatchObject({ claimed: true, status: 'done' })
+        expect(JSON.parse(String(dbRow(dir, actionJob.id).batch_meta)).tool.consumed).toBe(true)
+        expect(fs.existsSync(resumed.journalPath(actionJob.id))).toBe(true)
+    })
+
+    it('does not surface a prior submitted function call again on an output-only follow-up', async () => {
+        const dir = saveDir()
+        let creates = 0
+        const nextId = 'v1_followUp'
+        const { fetchImpl } = google({
+            [URL]: () => json({ id: creates++ === 0 ? ID : nextId }),
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+            [`${URL}/${nextId}`]: () => json({ id: nextId, status: 'requires_action', steps: [call(), call('private_new_call')] }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const created = await jobs.createBatchJob(toolArgs())
+        expect((await terminal(jobs, created.jobId)).status).toBe('done')
+        expect(jobs.claimJob(created.jobId)).toMatchObject({ success: true, claimed: true })
+        const next = await jobs.createBatchJob(continueArgs(created.jobId))
+        const job = await terminal(jobs, next.jobId)
+        expect(job.status).toBe('done')
+        expect(JSON.parse(fs.readFileSync(jobs.journalPath(job.id), 'utf8'))).toEqual({
+            status: 'requires_action', id: nextId, steps: [call('private_new_call')],
+        })
+    })
+
+    it('rolls back continuation consumption on local insert failure and honors Stop after claiming an action', async () => {
+        const dir = saveDir()
+        const { fetchImpl, calls } = google({ [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }) })
+        const jobs = store(dir, fetchImpl)
+        const initial = await jobs.createBatchJob(toolArgs())
+        const actionJob = await terminal(jobs, initial.jobId)
+        jobs.claimJob(actionJob.id)
+        const db = new Database(path.join(dir, 'model-jobs.db'))
+        try {
+            db.exec(`CREATE TRIGGER fail_test_child BEFORE INSERT ON model_jobs WHEN NEW.generation_id = 'next-turn'
+                BEGIN SELECT RAISE(ABORT, 'local write failure'); END`)
+        } finally { db.close() }
+        expect(await jobs.createBatchJob(continueArgs(actionJob.id))).toMatchObject({ httpStatus: 500 })
+        expect(JSON.parse(String(dbRow(dir, actionJob.id).batch_meta)).tool.consumed).toBeUndefined()
+        expect(fs.readdirSync(path.join(dir, 'model-jobs'))).toEqual([`${actionJob.id}.journal`])
+        expect(jobs.cancelBatchJob(actionJob.id)).toMatchObject({ success: true })
+        expect(jobs.getJob(actionJob.id)).toMatchObject({ batchCancelRequested: true })
+        expect(await jobs.createBatchJob(continueArgs(actionJob.id, { generationId: 'after-stop' }))).toMatchObject({ httpStatus: 409 })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
+    })
+
     it.each([TOKEN_URL, URL])('rejects a redirect from %s, with no secret or automatic retry', async (endpoint) => {
         const dir = saveDir()
         const { fetchImpl, calls } = google({
@@ -289,23 +945,25 @@ describe('durable Gemini Deferred interactions', () => {
         const dir = saveDir()
         const first = google({ [GET]: () => new Promise<Response>(() => {}) })
         const original = store(dir, first.fetchImpl)
-        const submitted = await original.createBatchJob(args())
+        const submitted = await original.createBatchJob(args({
+            extractJson: 'answer', body: { ...body(), response_format: { type: 'text', mime_type: 'application/json', schema: { type: 'object' } } },
+        }))
         original.close()
 
-        const steps = [answer('recovered answer')]
+        const steps = [answer('{"answer":"recovered answer"}')]
         const second = google({ [GET]: () => json({ id: ID, status: 'completed', steps }) })
         const resumed = store(dir, second.fetchImpl)
         const job = await terminal(resumed, submitted.jobId)
-        expect(job).toMatchObject({ status: 'done', claimed: false })
+        expect(job).toMatchObject({ status: 'done', claimed: false, extractJson: 'answer' })
         expect(second.calls.map(({ url }) => url)).toEqual([TOKEN_URL, GET])
         expect(JSON.parse(fs.readFileSync(resumed.journalPath(job.id), 'utf8'))).toEqual({ status: 'completed', steps })
     })
 
-    it('rejects corrupted persisted Deferred refs, model and target before OAuth on resume', async () => {
+    it('rejects corrupted persisted Deferred refs, model, target and quota project before OAuth on resume', async () => {
         const dir = saveDir()
         const first = google({ [GET]: () => new Promise<Response>(() => {}) })
         const original = store(dir, first.fetchImpl)
-        const created = await Promise.all(['ref', 'target', 'model'].map((chatId) => original.createBatchJob(args({ chatId }))))
+        const created = await Promise.all(['ref', 'target', 'model', 'quota'].map((chatId) => original.createBatchJob(args({ chatId }))))
         original.close()
         const db = new Database(path.join(dir, 'model-jobs.db'))
         try {
@@ -314,6 +972,9 @@ describe('durable Gemini Deferred interactions', () => {
             }), created[0].jobId)
             db.prepare('UPDATE model_jobs SET target_origin = ? WHERE id = ?').run('https://other.test', created[1].jobId)
             db.prepare('UPDATE model_jobs SET model = ? WHERE id = ?').run('models/gemini-4-argon', created[2].jobId)
+            db.prepare('UPDATE model_jobs SET batch_meta = ? WHERE id = ?').run(JSON.stringify({
+                ...JSON.parse(String(dbRow(dir, created[3].jobId).batch_meta)), quotaProject: 'test-project\r\nX-Foo: private',
+            }), created[3].jobId)
         } finally { db.close() }
         const second = google({})
         const resumed = store(dir, second.fetchImpl)

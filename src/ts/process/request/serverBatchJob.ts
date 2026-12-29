@@ -94,6 +94,9 @@ export interface ServerBatchJobOptions {
     sleep?: (ms: number) => Promise<void>
     fetchImpl?: typeof fetch
     onRequestLog?: (entry: BatchRequestLog) => void
+    auxiliary?: boolean
+    extractText?: (text: string) => string
+    parseToolAction?: (journal: unknown) => AdapterChatResponse
     /** Request/log context from the submitted batch (headers + body are
      *  client-side only and are repeated on the result row). */
     requestLog?: {
@@ -107,6 +110,10 @@ export interface ServerBatchCreateRequest {
     provider: 'anthropic' | 'vertex-gemini' | typeof VERTEX_GEMINI_DEFERRED
     chatId: string
     generationId: string
+    kind?: 'main' | 'aux'
+    extractJson?: string
+    toolUse?: true
+    previousJobId?: string
     adapterKind: string
     model?: string
     modelLabel?: string
@@ -186,6 +193,9 @@ export class ServerBatchJob implements ProviderBatchJob {
     private readonly fetchImpl: typeof fetch
     private readonly onRequestLog?: (entry: BatchRequestLog) => void
     private readonly requestLog?: ServerBatchJobOptions['requestLog']
+    private readonly auxiliary: boolean
+    private readonly extractText?: (text: string) => string
+    private readonly parseToolAction?: (journal: unknown) => AdapterChatResponse
     private cancelRequested = false
     private cancelSent = false
     private settled = false
@@ -205,6 +215,9 @@ export class ServerBatchJob implements ProviderBatchJob {
         this.fetchImpl = options.fetchImpl ?? fetch
         this.onRequestLog = options.onRequestLog
         this.requestLog = options.requestLog
+        this.auxiliary = options.auxiliary === true
+        this.extractText = options.extractText
+        this.parseToolAction = options.parseToolAction
     }
 
     getStatus(): ProviderJobStatus {
@@ -312,7 +325,7 @@ export class ServerBatchJob implements ProviderBatchJob {
                             this.setStatus({ state: 'canceled', message: 'Cancel requested; the server will finish it' }, onStatus)
                             return { type: 'canceled', result: canceled }
                         }
-                        const message = `${this.label} status unavailable; the answer will be recovered when the server is reachable`
+                        const message = this.auxiliary ? `${this.label} status unavailable` : `${this.label} status unavailable; the answer will be recovered when the server is reachable`
                         this.setStatus({ state: 'failed', message }, onStatus)
                         return { type: 'fail', result: message }
                     }
@@ -356,7 +369,7 @@ export class ServerBatchJob implements ProviderBatchJob {
                         }
                         resultFailures.fail(Date.now())
                         if (resultFailures.lost()) {
-                            const message = `${this.label} result unavailable; it will be recovered when the server is reachable`
+                            const message = this.auxiliary ? `${this.label} result unavailable` : `${this.label} result unavailable; it will be recovered when the server is reachable`
                             this.setStatus({ state: 'failed', message }, onStatus)
                             return { type: 'fail', result: message }
                         }
@@ -372,17 +385,27 @@ export class ServerBatchJob implements ProviderBatchJob {
                     }
                     let response: AdapterChatResponse
                     try {
-                        response = parseServerBatchResult(this.adapterKind, text)
+                        const journal = this.parseToolAction ? JSON.parse(text) : undefined
+                        response = this.parseToolAction && journal?.status === 'requires_action'
+                            ? this.parseToolAction(journal) : parseServerBatchResult(this.adapterKind, text)
+                        if (this.extractText && !response.toolCalls?.length) response.text = this.extractText(response.text)
                     } catch (error) {
-                        this.setStatus({ state: 'failed', message: errorText(error) }, onStatus)
-                        this.emitResultLog(job, { success: false, aborted: false, error: errorText(error) })
+                        const message = this.parseToolAction ? 'Gemini Deferred: invalid tool job result' : errorText(error)
+                        this.setStatus({ state: 'failed', message }, onStatus)
+                        this.emitResultLog(job, { success: false, aborted: false, error: message })
                         await this.claim()
-                        return { type: 'fail', result: errorText(error) }
+                        return { type: 'fail', result: message }
                     }
                     // Terminal before the claim, so the abort handler does not
                     // regress the status while the claim is in flight.
                     this.setStatus({ state: 'succeeded', message: `${this.label} completed` }, onStatus)
-                    await this.claim()
+                    // Tool calls are side effects: the live caller must win the
+                    // exclusive server claim BEFORE any MCP tool runs. A stale
+                    // or already-collected action fails closed; it is never
+                    // retried and never handed to the tool loop.
+                    const claimsAction = !!response.toolCalls?.length
+                    const claimResult = claimsAction ? await this.claimExclusive() : undefined
+                    if (!claimsAction) await this.claim()
                     if (signal?.aborted) {
                         // Stop landed during the claim. Stop wins (the send
                         // discards the answer), so also record the cancel: if
@@ -395,7 +418,17 @@ export class ServerBatchJob implements ProviderBatchJob {
                         this.emitResultLog(job, { success: false, aborted: true, error: canceled })
                         return { type: 'canceled', result: canceled }
                     }
-                    this.emitResultLog(job, { success: true, aborted: false, responseBody: text, usage: response.usage })
+                    if (claimResult !== undefined && claimResult !== 'claimed') {
+                        const message = claimResult === 'not-claimed'
+                            ? 'Gemini Deferred tool action is no longer available'
+                            : 'Gemini Deferred tool action claim failed'
+                        this.setStatus({ state: 'failed', message }, onStatus)
+                        this.emitResultLog(job, { success: false, aborted: false, error: message })
+                        return { type: 'fail', result: message }
+                    }
+                    this.emitResultLog(job, { success: true, aborted: false,
+                        responseBody: this.parseToolAction ? (response.toolCalls?.length ? '[tool actions omitted]' : response.text) : text,
+                        usage: response.usage })
                     return { type: 'success', response }
                 }
 
@@ -480,19 +513,33 @@ export class ServerBatchJob implements ProviderBatchJob {
         return text
     }
 
-    // Deliberately ignores the server's compare-and-swap result: even when
-    // another tab already collected the job, this live send still delivers
-    // its answer. A claim by a tab that never slotted it (a stale tab that
-    // did not know the chat) would otherwise lose the reply; a duplicate is
-    // the lesser failure, and the recovery hand-off grace makes it rare.
+    // Deliberately ignores the server's compare-and-swap result for ordinary
+    // final answers: even when another tab already collected the job, this
+    // live send still delivers its answer. A claim by a tab that never slotted
+    // it (a stale tab that did not know the chat) would otherwise lose the
+    // reply; a duplicate is the lesser failure, and the recovery hand-off
+    // grace makes it rare. Tool actions use claimExclusive() instead because
+    // executing their side effects twice is unacceptable.
     private async claim(): Promise<void> {
+        await this.claimExclusive()
+    }
+
+    private async claimExclusive(): Promise<'claimed' | 'not-claimed' | 'error'> {
         try {
-            await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/claim`, {
+            const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/claim`, {
                 method: 'POST',
                 headers: await authHeader(),
             })
+            if (!res.ok) return 'error'
+            let payload: unknown
+            try {
+                payload = await res.json()
+            } catch {
+                return 'error'
+            }
+            return (payload as { claimed?: unknown } | null)?.claimed === true ? 'claimed' : 'not-claimed'
         } catch {
-            // Best effort: idempotent recovery covers a missed claim.
+            return 'error'
         }
     }
 

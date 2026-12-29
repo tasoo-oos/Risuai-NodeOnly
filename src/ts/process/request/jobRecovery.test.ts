@@ -932,6 +932,49 @@ describe('recovered chat is persisted', () => {
 // --- discovery --------------------------------------------------------------
 
 describe('recoverModelJobs', () => {
+    test('ignores both terminal and running auxiliary Deferred jobs during discovery', async () => {
+        const { recovery, genState } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const aux = { kind: 'aux', jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred' }
+        const { calls } = setupServer({ unclaimed: [makeJob(aux)], active: [makeJob({ ...aux, id: 'aux-running', status: 'running' })] })
+        await recovery.recoverModelJobs()
+        expect(chat.message).toEqual([])
+        expect(get(genState.generationStates).size).toBe(0)
+        expect(calls.map((call) => call.url)).toEqual(expect.arrayContaining(['/api/model-jobs?unclaimed=1', '/api/model-jobs?active=1']))
+        expect(calls.map((call) => call.url).every((url) => !url.startsWith('/api/model-jobs/'))).toBe(true)
+    })
+
+    test('never restores or claims a requires_action tool journal, but still recovers a final main answer', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const deferred = {
+            kind: 'main', jobType: 'batch', batchProvider: 'vertex-gemini-deferred',
+            adapterKind: 'vertex-gemini-deferred', streaming: false,
+        } as const
+        const { calls, claims } = setupServer({
+            unclaimed: [
+                makeJob({ ...deferred, id: 'job-action', generationId: 'gen-action', requiresAction: true }),
+                makeJob({ ...deferred, id: 'job-final', generationId: 'gen-final', batchState: 'done' }),
+            ],
+            jsonJournals: {
+                'job-final': JSON.stringify({
+                    status: 'completed',
+                    steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Final answer' }] }],
+                }),
+            },
+        })
+
+        await recovery.recoverModelJobs()
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Final answer')
+        expect(chat.message[0].generationInfo).toMatchObject({ generationId: 'gen-final' })
+        expect(claims()).toEqual(['/api/model-jobs/job-final/claim'])
+        expect(calls.some((call) => call.url.includes('job-action'))).toBe(false)
+    })
+
     test('one failing job does not stop the rest', async () => {
         // The unreachable journal schedules a retry; don't leave it on the real clock.
         vi.useFakeTimers()
@@ -1496,6 +1539,33 @@ describe('attachRunningJob', () => {
         await vi.advanceTimersByTimeAsync(recovery.BATCH_TERMINAL_HANDOFF_MS + 3 * recovery.JOB_POLL_INTERVAL_MS)
 
         expect(chat.message).toHaveLength(0)
+        expect(calls.some((call) => call.url.endsWith('/claim'))).toBe(false)
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        status.stopStatusTimer()
+    })
+
+    test('a Deferred job that became requires_action is never claimed, streamed or restored', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const batch = {
+            kind: 'main', jobType: 'batch', batchProvider: 'vertex-gemini-deferred',
+            adapterKind: 'vertex-gemini-deferred', streaming: false,
+        } as const
+        const { calls } = setupServer({
+            jobStates: {
+                'job-1': [
+                    makeJob({ ...batch, status: 'done', batchState: 'done', requiresAction: true }),
+                ],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({ ...batch, status: 'running', batchState: 'running' }) as any)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+
+        expect(chat.message).toHaveLength(0)
+        expect(calls.some((call) => call.url.endsWith('/stream'))).toBe(false)
         expect(calls.some((call) => call.url.endsWith('/claim'))).toBe(false)
         expect(genState.isChatGenerating('chat-1')).toBe(false)
         status.stopStatusTimer()
