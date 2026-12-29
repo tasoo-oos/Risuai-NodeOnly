@@ -106,6 +106,10 @@ export function createPresetBatchToolLoopJob<Prepared>(
             // runToolLoop swallows errors raised after tools ran (to avoid
             // replaying side effects), so the loop remembers an abort itself.
             let abortMessage: string | undefined
+            // Deferred continuation finish reasons (incomplete/requires_
+            // continuation) must survive the tool loop so the main-chat
+            // warning is not silently dropped.
+            let lastFinishReason: string | undefined
             try {
                 const result = await runToolLoop(options.initialMessages, {
                     maxSteps: options.maxSteps,
@@ -197,6 +201,7 @@ export function createPresetBatchToolLoopJob<Prepared>(
                             }
                             throw new Error(response.result ?? `${options.providerLabel} batch did not complete successfully`)
                         }
+                        lastFinishReason = response.response.finishReason
                         if (response.response.toolCalls && response.response.toolCalls.length > 0) {
                             if (signal.aborted) {
                                 // The next turn can never be submitted, so do
@@ -223,7 +228,7 @@ export function createPresetBatchToolLoopJob<Prepared>(
                 if (abortMessage || (betweenTurns && signal.aborted)) {
                     return settle({ type: 'canceled', result: abortMessage ?? cancelMessage() })
                 }
-                return settle({ type: 'success', result })
+                return settle({ type: 'success', result, ...(lastFinishReason && { finishReason: lastFinishReason }) })
             } catch (err) {
                 if (lastFailure) return settle(lastFailure)
                 if (err instanceof ToolLoopAbortError || signal.aborted) {

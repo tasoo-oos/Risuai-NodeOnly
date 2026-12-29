@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     ensureChatHydrated: vi.fn(),
     saveChatToServer: vi.fn(async () => {}),
     risuEscape: vi.fn((t: string) => t),
+    requestLogs: [] as any[],
 }))
 
 vi.mock('src/ts/plugins/plugins.svelte', () => ({
@@ -37,6 +38,19 @@ vi.mock('src/ts/alert', () => ({
 }))
 vi.mock('src/ts/parser/escape', () => ({
     risuEscape: mocks.risuEscape,
+}))
+vi.mock('src/ts/requestLog', () => ({
+    recordRequestLog: (...args: unknown[]) => { mocks.requestLogs.push(args[0]) },
+}))
+vi.mock('../templates/jsonSchema', () => ({
+    extractJSON: (text: string, selector: string) => {
+        try {
+            const value = (JSON.parse(text) as Record<string, unknown>)[selector]
+            return value === undefined ? text : String(value)
+        } catch {
+            return text
+        }
+    },
 }))
 
 const { risuEscape: realEscape } = await vi.importActual<typeof import('src/ts/parser/escape')>('src/ts/parser/escape')
@@ -186,6 +200,7 @@ function setupServer(behavior: ServerBehavior) {
 
 beforeEach(() => {
     mocks.db = { characters: [], inlayErrorResponse: true, showRequestStatus: true }
+    mocks.requestLogs.length = 0
     mocks.notifyError.mockReset()
     mocks.notifyInfo.mockReset()
     mocks.ensureChatHydrated.mockReset()
@@ -196,6 +211,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+    if (vi.isFakeTimers()) vi.clearAllTimers()
     vi.unstubAllGlobals()
     vi.useRealTimers()
 })
@@ -437,6 +453,76 @@ describe('recoverTerminalJob', () => {
             outputTokens: 3,
         })
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+        // Anthropic batch log behavior is unchanged: decoded text, not raw JSON.
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: 'batch answer' })
+    })
+
+    test('recovers a partial Deferred journal with metadata and a warning outside the assistant text', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        mocks.afterReplacers.add(async (text: string) => `${text} [replaced]`)
+        const { claims } = setupServer({
+            jsonJournals: { 'job-1': JSON.stringify({
+                status: 'requires_continuation',
+                steps: [{ type: 'model_output', content: [{ type: 'text', text: '<partial>' }] }],
+                usage: { total_input_tokens: 50, total_output_tokens: 5, total_thought_tokens: 2 },
+            }) },
+        })
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred',
+            batchState: 'done', streaming: false, escapeOutput: true,
+        }) as any)
+
+        expect(chat.message[0].data).toBe(`${realEscape('<partial>')} [replaced]`)
+        expect(chat.message[0].generationInfo).toMatchObject({ inputTokens: 50, outputTokens: 7, stopReason: 'requires_continuation', truncated: true })
+        expect(mocks.notifyInfo).toHaveBeenCalledWith(expect.stringMatching(/partial response.*continuation/i))
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
+    test('recovered Vertex Batch logs the raw Google JSON while the chat text stays decoded', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const journal = JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'batch ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 },
+            modelVersion: 'gemini-4-argon',
+            responseId: 'provider-response-1',
+        })
+        const { claims } = setupServer({ jsonJournals: { 'job-1': journal } })
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch', batchProvider: 'vertex-gemini', adapterKind: 'google-gemini',
+            batchState: 'done', streaming: false,
+        }) as any)
+
+        expect(chat.message[0].data).toBe('batch ok')
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: journal })
+    })
+
+    test('recovered Deferred logs the enriched raw provider JSON while the chat text stays extracted', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const journal = JSON.stringify({
+            id: 'interaction-1', model: 'gemini-4-argon', status: 'completed',
+            metadata: { kept: 'provider-metadata' },
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"answer":"OK"}' }] }],
+            usage: { total_input_tokens: 5, total_output_tokens: 1 },
+        })
+        const { claims } = setupServer({ jsonJournals: { 'job-1': journal } })
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred',
+            batchState: 'done', streaming: false, extractJson: 'answer',
+        }) as any)
+
+        expect(chat.message[0].data).toBe('OK')
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: journal })
     })
 
     test('restores model and token metadata on a recovered message', async () => {
@@ -908,7 +994,58 @@ describe('recovered chat is persisted', () => {
 // --- discovery --------------------------------------------------------------
 
 describe('recoverModelJobs', () => {
+    test('polls reattached batch jobs at a 3s cadence', async () => {
+        const { recovery } = await loadModules()
+        expect(recovery.JOB_POLL_INTERVAL_MS).toBe(3000)
+    })
+
+    test('ignores both terminal and running auxiliary Deferred jobs during discovery', async () => {
+        const { recovery, genState } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const aux = { kind: 'aux', jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred' }
+        const { calls } = setupServer({ unclaimed: [makeJob(aux)], active: [makeJob({ ...aux, id: 'aux-running', status: 'running' })] })
+        await recovery.recoverModelJobs()
+        expect(chat.message).toEqual([])
+        expect(get(genState.generationStates).size).toBe(0)
+        expect(calls.map((call) => call.url)).toEqual(expect.arrayContaining(['/api/model-jobs?unclaimed=1', '/api/model-jobs?active=1']))
+        expect(calls.map((call) => call.url).every((url) => !url.startsWith('/api/model-jobs/'))).toBe(true)
+    })
+
+    test('never restores or claims a requires_action tool journal, but still recovers a final main answer', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const deferred = {
+            kind: 'main', jobType: 'batch', batchProvider: 'vertex-gemini-deferred',
+            adapterKind: 'vertex-gemini-deferred', streaming: false,
+        } as const
+        const finalJournal = JSON.stringify({
+            status: 'completed',
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Final answer' }] }],
+        })
+        const { calls, claims } = setupServer({
+            unclaimed: [
+                makeJob({ ...deferred, id: 'job-action', generationId: 'gen-action', requiresAction: true }),
+                makeJob({ ...deferred, id: 'job-final', generationId: 'gen-final', batchState: 'done' }),
+            ],
+            jsonJournals: { 'job-final': finalJournal },
+        })
+
+        await recovery.recoverModelJobs()
+
+        expect(chat.message).toHaveLength(1)
+        expect(chat.message[0].data).toBe('Final answer')
+        expect(chat.message[0].generationInfo).toMatchObject({ generationId: 'gen-final' })
+        expect(claims()).toEqual(['/api/model-jobs/job-final/claim'])
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: finalJournal })
+        expect(calls.some((call) => call.url.includes('job-action'))).toBe(false)
+    })
+
     test('one failing job does not stop the rest', async () => {
+        // The unreachable journal schedules a retry; don't leave it on the real clock.
+        vi.useFakeTimers()
         const { recovery } = await loadModules()
         const chat = makeChat()
         mocks.db.characters = [makeChar(chat)]
@@ -1046,6 +1183,8 @@ describe('recoverModelJobs', () => {
     })
 
     test('unreachable job API is a silent no-op', async () => {
+        // The pending retry must not reach the next test's fetch stub.
+        vi.useFakeTimers()
         const { recovery } = await loadModules()
         vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
         await expect(recovery.recoverModelJobs()).resolves.toBeUndefined()
@@ -1468,6 +1607,33 @@ describe('attachRunningJob', () => {
         await vi.advanceTimersByTimeAsync(recovery.BATCH_TERMINAL_HANDOFF_MS + 3 * recovery.JOB_POLL_INTERVAL_MS)
 
         expect(chat.message).toHaveLength(0)
+        expect(calls.some((call) => call.url.endsWith('/claim'))).toBe(false)
+        expect(genState.isChatGenerating('chat-1')).toBe(false)
+        status.stopStatusTimer()
+    })
+
+    test('a Deferred job that became requires_action is never claimed, streamed or restored', async () => {
+        vi.useFakeTimers()
+        const { recovery, genState, status } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const batch = {
+            kind: 'main', jobType: 'batch', batchProvider: 'vertex-gemini-deferred',
+            adapterKind: 'vertex-gemini-deferred', streaming: false,
+        } as const
+        const { calls } = setupServer({
+            jobStates: {
+                'job-1': [
+                    makeJob({ ...batch, status: 'done', batchState: 'done', requiresAction: true }),
+                ],
+            },
+        })
+
+        recovery.attachRunningJob(makeJob({ ...batch, status: 'running', batchState: 'running' }) as any)
+        await vi.advanceTimersByTimeAsync(recovery.JOB_POLL_INTERVAL_MS + 50)
+
+        expect(chat.message).toHaveLength(0)
+        expect(calls.some((call) => call.url.endsWith('/stream'))).toBe(false)
         expect(calls.some((call) => call.url.endsWith('/claim'))).toBe(false)
         expect(genState.isChatGenerating('chat-1')).toBe(false)
         status.stopStatusTimer()

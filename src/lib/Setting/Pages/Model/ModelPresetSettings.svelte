@@ -25,6 +25,7 @@
     import { alertConfirm, notifySuccess } from "src/ts/alert";
     import { testModelPreset, type ModelPresetTestResult } from "src/ts/process/request/request";
     import { presetAnthropicCacheTtl } from "src/ts/process/request/modelPresetBinding";
+    import { presetSelectsVertexDeferred, vertexDeferredEditorSchema } from "src/ts/preset/registry/vertexBatchTier";
     import { getOfficialRegistry, getPresetUpdateStatus, syncRemoteRegistry } from "src/ts/preset/registry";
     import { buildSeenMap, computeRegistryNotice, noticeCount } from "src/ts/preset/registry/notice";
     import { TOOL_CAPABLE_ADAPTER_KINDS, VISION_CAPABLE_ADAPTER_KINDS, presetConsumesCachePoint, type AnthropicCacheTtl } from "src/ts/preset/types";
@@ -69,6 +70,8 @@
             ? DBState.db.modelPresets.find(p => p.id === editingId) ?? null
             : null
     );
+    const displaySchema = $derived(editingPreset ? vertexDeferredEditorSchema(editingPreset) : []);
+    const isDeferred = $derived(editingPreset ? presetSelectsVertexDeferred(editingPreset) : false);
 
     // If the preset being edited disappears (deleted elsewhere), fall back to list.
     $effect(() => {
@@ -265,7 +268,7 @@
                     {/if}
                 </div>
                 <SchemaFormRenderer
-                    schema={editingPreset.profileSnapshot.schema}
+                    schema={displaySchema}
                     uiSchema={editingPreset.profileSnapshot.uiSchema}
                     userValues={editingPreset.userValues}
                     visibility="basic"
@@ -430,12 +433,21 @@
                     </div>
                 {/if}
                 <SchemaFormRenderer
-                    schema={editingPreset.profileSnapshot.schema}
+                    schema={displaySchema}
                     uiSchema={editingPreset.profileSnapshot.uiSchema}
                     userValues={editingPreset.userValues}
                     visibility="advanced"
                     preset={editingPreset}
                 />
+                {#if isDeferred}
+                    <div class="flex items-center justify-between gap-3 mt-4">
+                        <div class="flex flex-col gap-1">
+                            <span class="text-sm text-textcolor">{language.deferredOmitSampling}</span>
+                            <span class="text-xs text-textcolor2">{language.deferredOmitSamplingHelp}</span>
+                        </div>
+                        <ShSwitch checked={editingPreset.deferredOmitUnsupportedSampling === true} onCheckedChange={(v) => { editingPreset.deferredOmitUnsupportedSampling = v }} />
+                    </div>
+                {/if}
                 <div class="flex flex-col gap-1 mt-6">
                     <span class="text-sm text-textcolor">{language.tokenizerOverride}</span>
                     <span class="text-xs text-textcolor2">{language.tokenizerOverrideHelp}</span>

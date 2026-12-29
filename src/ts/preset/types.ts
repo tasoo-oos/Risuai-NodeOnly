@@ -362,6 +362,8 @@ export interface ModelPreset {
     // requests byte-identical to before. Runtime cache state lives in
     // localStorage, never in the db.
     promptCaching?: GeminiPromptCachingConfig
+    /** Deferred only: allow omission of explicitly unsupported sampling overrides. */
+    deferredOmitUnsupportedSampling?: boolean
     // Anthropic prompt-cache breakpoints (anthropic-messages adapter only).
     // Replaces the global classic `db.claude1HourCaching` for this preset.
     //   'off' — send no cache_control at all (message.cachePoint is ignored),

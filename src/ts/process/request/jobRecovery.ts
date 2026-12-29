@@ -15,13 +15,14 @@ import { addBadge, clearStatus, endStatus, startStatus } from 'src/ts/status/req
 import { authHeader, isShortJobBody } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
 import { parseSseStream } from 'src/ts/preset/adapter/sse'
-import { requestStatusText } from './requestStatusText'
+import { asyncRequestStatusText, deferredPartialWarning } from './requestStatusText'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
 import { extractErrorMessage } from 'src/ts/preset/adapter/error'
 import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
 import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter/types'
+import { parseVertexDeferredResponse, VERTEX_GEMINI_DEFERRED } from './vertexGeminiDeferred'
 
 // Bootstrap recovery for server-side model jobs (Stage 4 of
 // .agent/notes/model-preset-server-side-requests.md, §3 "복귀" / §5 row 4).
@@ -53,6 +54,11 @@ import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter
 export interface ModelJobRecord {
     id: string
     chatId: string
+    kind?: 'main' | 'aux'
+    extractJson?: string
+    /** The stored Deferred result is a requires_action tool journal. It is
+     *  owned by the live tool loop and must never be restored or executed. */
+    requiresAction?: boolean
     generationId?: string | null
     adapterKind?: string | null
     /** Model id, recorded at job creation (absent on jobs from older builds). */
@@ -99,14 +105,14 @@ export interface ModelJobRecord {
 // cadence so their terminal hand-off agrees with the live batch observer.
 export const JOB_POLL_INITIAL_MS = 3000
 export const JOB_POLL_MAX_MS = 15000
-export const JOB_POLL_INTERVAL_MS = 5000
+export const JOB_POLL_INTERVAL_MS = 3000
 // Relay jobs: the deadline outlives the server's max upstream timeout (1h) so
 // we never abandon a job the server still considers live. Batch jobs use the
 // server-recorded provider deadline instead (they can run for days).
 export const JOB_POLL_DEADLINE_MS = 65 * 60 * 1000
 const BATCH_POLL_GRACE_MS = 5 * 60 * 1000
 // How long a reattached poller leaves a finished, unclaimed batch to a live
-// observer in another tab (which polls every 5 s and claims on read) before
+// observer in another tab (which polls every 3 s and claims on read) before
 // slotting the answer in itself.
 export const BATCH_TERMINAL_HANDOFF_MS = 15_000
 
@@ -160,6 +166,16 @@ export interface DecodedJournal {
     text: string
     finishReason?: string
     usage?: AdapterUsage
+    /** The raw non-streaming journal JSON, kept for provider-JSON result logs. */
+    journalText?: string
+}
+
+// Vertex Batch and Deferred journals are provider JSON with metadata; keep
+// that raw JSON in the recovered request-log row while chat text stays decoded.
+function keepsRawJournalResponseBody(job: ModelJobRecord): boolean {
+    if (job.streaming === true) return false
+    if (job.adapterKind === VERTEX_GEMINI_DEFERRED) return true
+    return job.adapterKind === 'google-gemini' && job.jobType === 'batch'
 }
 
 export async function decodeStreamingJournal(
@@ -217,12 +233,13 @@ export function decodeJsonJournal(kind: string | null | undefined, text: string)
     return decodeJsonJournalDetailed(kind, text).text
 }
 
-export function decodeJsonJournalDetailed(kind: string | null | undefined, text: string): DecodedJournal {
+export function decodeJsonJournalDetailed(kind: string | null | undefined, text: string, extractText?: (text: string) => string): DecodedJournal {
     const raw: unknown = JSON.parse(text)
     const response = kind === 'anthropic-messages' ? parseAnthropicMessage(raw)
         : kind === 'google-gemini' ? parseGeminiResponse(raw)
+        : kind === VERTEX_GEMINI_DEFERRED ? parseVertexDeferredResponse(raw)
         : parseChatCompletion(raw)
-    return { text: formatReasoningParts(response.reasoning) + response.text, usage: response.usage, ...(response.finishReason && { finishReason: response.finishReason }) }
+    return { text: formatReasoningParts(response.reasoning) + (extractText ? extractText(response.text) : response.text), usage: response.usage, ...(response.finishReason && { finishReason: response.finishReason }) }
 }
 
 // --- chat lookup / slot-in --------------------------------------------------
@@ -408,6 +425,8 @@ function recordJobRecoveryLog(
     job: ModelJobRecord,
     result: ({ ok: true } & DecodedJournal) | { ok: false, error: string },
 ): void {
+    const deferred = job.adapterKind === VERTEX_GEMINI_DEFERRED
+    const rawJournalLog = keepsRawJournalResponseBody(job)
     recordRequestLog({
         timestamp: Date.now(),
         category: 'llm',
@@ -420,10 +439,10 @@ function recordJobRecoveryLog(
         // where query-auth providers put the key), so a recovered entry shows
         // the same endpoint a live one does. Older jobs predating that column
         // fall back to the adapter kind.
-        url: job.targetOrigin ?? `https://model-job.local/${job.adapterKind ?? 'unknown'}`,
+        url: (deferred ? job.batchResult?.url : undefined) ?? job.targetOrigin ?? `https://model-job.local/${job.adapterKind ?? 'unknown'}`,
         model: job.model,
-        method: 'POST',
-        status: job.upstreamStatus ?? undefined,
+        method: deferred ? 'GET' : 'POST',
+        status: (deferred ? job.batchResult?.status : undefined) ?? job.upstreamStatus ?? undefined,
         success: result.ok === true,
         route: 'job',
         streaming: job.streaming === true,
@@ -432,7 +451,9 @@ function recordJobRecoveryLog(
         durationMs: (typeof job.endedAt === 'number' && typeof job.createdAt === 'number')
             ? job.endedAt - job.createdAt
             : undefined,
-        responseBody: result.ok === true ? result.text : undefined,
+        responseBody: result.ok === true
+            ? (rawJournalLog ? (result.journalText ?? result.text) : result.text)
+            : undefined,
         errorMessage: result.ok === false ? result.error : undefined,
         // Harvested from the journal by the same adapter parsers a live run
         // uses, so a recovered generation counts in the usage statistics.
@@ -494,7 +515,12 @@ function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
 }
 
 async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & DecodedJournal) | { ok: false, error: string }> {
-    const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, { headers: await authHeader() })
+    // Defense in depth: a tool action journal is not a chat answer. Never
+    // decode (or later claim/slot) it even if a caller forgot the entry guard.
+    if (job.requiresAction === true) return { ok: false, error: 'Gemini Deferred tool action was not recovered' }
+    const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, {
+        headers: await authHeader(), cache: 'no-store',
+    })
     if (!res.ok || !res.body) {
         throw new Error(`model job journal unavailable (HTTP ${res.status})`)
     }
@@ -512,13 +538,24 @@ async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & Decod
     // than turning into a decode error or partial continuation apply.
     const rawBytes = await readAllJobBytes(res, expectedJobBytes(job, res))
     try {
+        let extractText: ((text: string) => string) | undefined
+        if (job.adapterKind === VERTEX_GEMINI_DEFERRED && job.extractJson) {
+            const { extractJSON } = await import('../templates/jsonSchema')
+            const selector = job.extractJson
+            extractText = (text) => extractJSON(text, selector)
+        }
+        const rawText = job.streaming ? undefined : new TextDecoder('utf-8').decode(rawBytes)
         const decoded = job.streaming
             ? await decodeStreamingJournalDetailed(job.adapterKind, streamFromBytes(rawBytes))
-            : decodeJsonJournalDetailed(job.adapterKind, new TextDecoder('utf-8').decode(rawBytes))
+            : decodeJsonJournalDetailed(job.adapterKind, rawText!, extractText)
         if (decoded.text.trim().length === 0) {
             return { ok: false, error: 'Recovered response was empty' }
         }
-        return { ok: true, ...decoded }
+        return {
+            ok: true,
+            ...decoded,
+            ...(rawText !== undefined && keepsRawJournalResponseBody(job) ? { journalText: rawText } : {}),
+        }
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
@@ -624,6 +661,7 @@ function replaceInlineError(
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
 export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
+    if (job.kind === 'aux' || job.requiresAction === true) return
     const existing = recoveringJobs.get(job.id)
     if (existing) return existing
     const task = recoverTerminalJobInner(job).finally(() => {
@@ -913,6 +951,10 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
     }
     if (needsSave(mutated, targetExistingIdx) && !(await persistRecoveredChat(targetLoc, job))) return
     await claimJob(job.id)
+    if (mutated && result.ok && job.adapterKind === VERTEX_GEMINI_DEFERRED) {
+        const warning = deferredPartialWarning(result.finishReason)
+        if (warning) notifyInfo(warning)
+    }
     if (job.jobType === 'batch') clearPendingSend(job.chatId)
 }
 
@@ -927,6 +969,7 @@ const attachedJobs = new Set<string>()
 // guard (client-side complement to the server's 409), publish a 'background'
 // status entry, and poll until terminal → same slot-in as discovery.
 export function attachRunningJob(job: ModelJobRecord): void {
+    if (job.kind === 'aux' || job.requiresAction === true) return
     const genKey = chatGenKey(job.chatId)
     const registeredGenId = job.generationId ?? uuidv4()
     if (attachedJobs.has(job.id)) return
@@ -976,11 +1019,12 @@ export function attachRunningJob(job: ModelJobRecord): void {
 // "running" while the cancel is in flight.
 function publishRecoveredBatchStatus(statusId: string, job: ModelJobRecord, cancelRequested: boolean): void {
     const canceled = cancelRequested || job.batchCancelRequested === true || job.batchState === 'cancel-requested'
+    const deferred = job.batchProvider === VERTEX_GEMINI_DEFERRED
     const text = canceled
-        ? requestStatusText('batchCancelRequested')
+        ? asyncRequestStatusText('batchCancelRequested', deferred)
         : (job.batchState === 'submitted' || job.batchState === 'queued'
-            ? requestStatusText('batchSubmitted')
-            : requestStatusText('batchRunning'))
+            ? asyncRequestStatusText('batchSubmitted', deferred)
+            : asyncRequestStatusText('batchRunning', deferred))
     safeStatus(() => addBadge(statusId, { key: 'batch', text, tone: canceled ? 'warn' : 'info' }))
 }
 
@@ -1001,6 +1045,7 @@ async function pollRunningJob(
     abortSignal?: AbortSignal,
 ): Promise<void> {
     const isBatch = job.jobType === 'batch'
+    const deferred = job.batchProvider === VERTEX_GEMINI_DEFERRED
     let interval = isBatch ? JOB_POLL_INTERVAL_MS : JOB_POLL_INITIAL_MS
     // Relay jobs give up after the server's max upstream window. A batch can
     // legitimately run for days, so it uses the provider deadline the server
@@ -1043,10 +1088,10 @@ async function pollRunningJob(
             // batch's terminal badge (batchStatusJob.ts).
             if (isBatch) {
                 safeStatus(() => addBadge(statusId, outcome === 'done'
-                    ? { key: 'batch', text: requestStatusText('batchSucceeded'), tone: 'success' }
+                    ? { key: 'batch', text: asyncRequestStatusText('batchSucceeded', deferred), tone: 'success' }
                     : {
                         key: 'batch',
-                        text: requestStatusText(outcome === 'failed' ? 'batchFailed' : 'batchCanceled'),
+                        text: asyncRequestStatusText(outcome === 'failed' ? 'batchFailed' : 'batchCanceled', deferred),
                         tone: 'warn',
                     }))
             }
@@ -1088,7 +1133,9 @@ async function pollRunningJob(
         }
         let res: Response
         try {
-            res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}`, { headers: await authHeader() })
+            res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}`, {
+                headers: await authHeader(), cache: 'no-store',
+            })
         } catch {
             continue // transient network failure — keep polling
         }
@@ -1111,6 +1158,15 @@ async function pollRunningJob(
                 updateBatchBadge(current)
             }
             continue
+        }
+        if (current.requiresAction === true) {
+            // A recovered poller has no live tool loop: it must never claim,
+            // decode, restore or execute an intermediate requires_action
+            // journal. Release the chat guard and leave the row to the server
+            // (it is excluded from the pending-work guard).
+            diag(`poll ${job.id.slice(0, 8)}: requires_action is not recoverable`)
+            finish('aborted')
+            return
         }
         diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
         if (isBatch && cancelRequested) {
@@ -1169,10 +1225,17 @@ async function pollRunningJob(
 // --- discovery entry point --------------------------------------------------
 
 async function listJobs(filter: 'unclaimed' | 'active'): Promise<ModelJobRecord[]> {
-    const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader() })
+    const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader(), cache: 'no-store' })
     if (!res.ok) return [] // older server without the job API — recovery is a no-op
     const parsed = await res.json()
-    return Array.isArray(parsed?.jobs) ? parsed.jobs : []
+    // Auxiliary jobs are not chat messages. requires_action tool journals are
+    // owned by a live tool loop and are never recoverable: filtering them here
+    // keeps them out of both recovery and the pending-send jobChatIds set, so
+    // an unclaimed action (no tool has run yet) cannot clear an interrupted
+    // send's resumable record.
+    return Array.isArray(parsed?.jobs)
+        ? parsed.jobs.filter((job: ModelJobRecord) => job?.kind !== 'aux' && job?.requiresAction !== true)
+        : []
 }
 
 // --- pending sends (resumable-send evaluation) ------------------------------

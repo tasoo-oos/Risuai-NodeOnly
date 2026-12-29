@@ -510,7 +510,7 @@ describe('applyModelPresetDefaults batch tier upgrade', () => {
         expect(healed.userValues.sharedRequestType).toBe('batch')
 
         const upgradedNullEnum = db.modelPresets.find((p: any) => p?.id === 'null-enum')
-        expect(upgradedNullEnum.profileSnapshot.schema[1].enum.map((o: any) => o?.value)).toEqual([undefined, 'flex', 'batch'])
+        expect(upgradedNullEnum.profileSnapshot.schema[1].enum.map((o: any) => o?.value)).toEqual([undefined, 'flex', 'batch', 'deferred'])
         const untouched = db.modelPresets.find((p: any) => p?.id === 'anthropic-preset')
         expect(untouched).toBe(nullOnlyEnum)
 

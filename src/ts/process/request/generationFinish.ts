@@ -8,6 +8,7 @@ export function generationFinish(reason?: string) {
     if (!reason) return {}
     return {
         stopReason: reason,
-        truncated: reason === 'length' || reason === 'max_tokens' || reason === 'MAX_TOKENS',
+        truncated: reason === 'length' || reason === 'max_tokens' || reason === 'MAX_TOKENS'
+            || reason === 'incomplete' || reason === 'requires_continuation',
     }
 }

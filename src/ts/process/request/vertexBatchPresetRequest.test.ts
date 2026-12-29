@@ -1,6 +1,9 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { ModelPreset } from 'src/ts/preset/types'
 import { get } from 'svelte/store'
+import { loadBundledRegistry } from 'src/ts/preset/registry/loader'
+import { resolveSnapshot } from 'src/ts/preset/registry/snapshot'
+import { alertStore, bodyIntercepterStore } from 'src/ts/stores.svelte'
 
 // request.ts sits on top of the whole app graph; the preset pipeline only needs
 // these seams, so mock the DB/UI/transport modules it imports instead of loading
@@ -8,6 +11,9 @@ import { get } from 'svelte/store'
 const h = vi.hoisted(() => ({
     fetchNative: vi.fn(),
     recordRequestLog: vi.fn(),
+    callTool: vi.fn(),
+    confirm: vi.fn(),
+    forceDeferredFalse: false,
     tokenCalls: 0,
     db: {} as Record<string, unknown>,
 }))
@@ -16,6 +22,10 @@ vi.mock('src/ts/storage/database.svelte', () => ({
     getDatabase: () => h.db,
     getCurrentChat: () => undefined,
     getCurrentCharacter: () => undefined,
+}))
+vi.mock('src/ts/platform', async (original) => ({
+    ...await original<typeof import('src/ts/platform')>(),
+    isNodeServer: true,
 }))
 vi.mock('src/ts/globalApi.svelte', () => ({
     fetchNative: (...args: unknown[]) => h.fetchNative(...args),
@@ -45,9 +55,20 @@ vi.mock('src/ts/plugins/plugins.svelte', () => ({
     pluginProcess: {},
     pluginV2: { replacerbeforeRequest: new Map(), replacerafterRequest: new Map() },
 }))
+vi.mock('src/ts/alert', () => ({
+    notifyInfo: vi.fn(),
+    notifyError: vi.fn(),
+    notifySuccess: vi.fn(),
+    alertError: vi.fn(),
+    alertNormal: vi.fn(),
+    alertInput: vi.fn(),
+    alertWait: vi.fn(),
+    alertClear: vi.fn(),
+    waitAlert: async () => {},
+}))
 vi.mock('../mcp/mcp', () => ({
     getTools: async () => [],
-    callTool: vi.fn(),
+    callTool: (...args: unknown[]) => h.callTool(...args),
     encodeToolCall: vi.fn(),
     decodeToolCall: vi.fn(),
 }))
@@ -66,15 +87,39 @@ vi.mock('src/ts/preset/adapter/googleServiceAccount/cache', async (importOrigina
     ...(await importOriginal<typeof import('src/ts/preset/adapter/googleServiceAccount/cache')>()),
     getDefaultServiceAccountTokenCache: () => tokenCache,
 }))
+vi.mock('src/ts/preset/registry/vertexBatchTier', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('src/ts/preset/registry/vertexBatchTier')>()
+    return {
+        ...actual,
+        presetSelectsVertexDeferred: (preset: ModelPreset) =>
+            h.forceDeferredFalse ? false : actual.presetSelectsVertexDeferred(preset),
+    }
+})
 
-const { requestModelPreset, createPresetBatchJobResponse } = await import('./request')
+const {
+    requestModelPreset, createPresetBatchJobResponse, testModelPreset, confirmCustomVertexEndpoint,
+} = await import('./request')
 const genState = await import('src/ts/process/generationState')
+const nativeConfirm = Object.getOwnPropertyDescriptor(window, 'confirm')
 
 beforeEach(() => {
     h.fetchNative.mockReset()
     h.recordRequestLog.mockReset()
+    h.callTool.mockReset()
+    h.confirm.mockReset().mockReturnValue(true)
+    Object.defineProperty(window, 'confirm', { configurable: true, value: h.confirm })
+    h.forceDeferredFalse = false
+    try {
+        globalThis.localStorage?.removeItem('risu.vertexCustomBases.v1')
+        globalThis.localStorage?.removeItem('risu.vertexCustomBases.v2')
+    } catch { /* optional */ }
     h.tokenCalls = 0
     h.db = {}
+})
+
+afterEach(() => {
+    if (nativeConfirm) Object.defineProperty(window, 'confirm', nativeConfirm)
+    else Reflect.deleteProperty(window, 'confirm')
 })
 
 const SA_JSON = JSON.stringify({
@@ -239,7 +284,7 @@ describe('requestModelPreset — Vertex batch preview', () => {
             },
         })
         expect(preview.headers).toEqual({
-            Authorization: 'Bearer ya29.preset',
+            Authorization: '[REDACTED]',
             'Content-Type': 'application/json',
         })
         expect(preview.input.uri).toBe('gs://farm-bucket/risu-batch/preview/input.jsonl')
@@ -634,6 +679,713 @@ describe('createPresetBatchJobResponse', () => {
             expect(get(genState.generationStates).get(key)?.batchWait).toBe(false)
         } finally {
             genState.endGeneration(key)
+        }
+    })
+})
+
+function deferredPreset(): ModelPreset {
+    const preset = vertexPreset({ sharedRequestType: 'deferred' })
+    preset.profileSnapshot = resolveSnapshot(loadBundledRegistry(), 'vertex-gemini-native:gemini-4-argon')
+    preset.userValues = { serviceAccountJson: SA_JSON, sharedRequestType: 'deferred' }
+    return preset
+}
+
+describe('requestModelPreset — Vertex Gemini Deferred', () => {
+    const jobsUrl = 'https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/interactions'
+
+    test('previews the real bundled Argon default body without auth, GCS, or client OAuth', async () => {
+        // No synthetic prompt when an app continuation already ends in a user turn.
+        const res = await requestModelPreset(requestArg({ previewBody: true, continue: true, formated: [
+            { role: 'system', content: 'System' }, { role: 'user', content: 'First' },
+            { role: 'assistant', content: 'Previous answer' }, { role: 'user', content: 'Next' },
+        ] }), deferredPreset())
+        expect(res.type).toBe('success')
+        if (res.type !== 'success') throw new Error(JSON.stringify(res))
+        expect(JSON.parse(res.result)).toEqual({
+            url: jobsUrl, method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: {
+                model: 'gemini-4-argon', service_tier: 'deferred', background: true, store: true,
+                system_instruction: 'System', generation_config: { max_output_tokens: 32768, thinking_summaries: 'none' },
+                input: [
+                    { type: 'user_input', content: [{ type: 'text', text: 'First' }] },
+                    { type: 'model_output', content: [{ type: 'text', text: 'Previous answer' }] },
+                    { type: 'user_input', content: [{ type: 'text', text: 'Next' }] },
+                ],
+            },
+        })
+        expect(res.result).not.toContain('private_key')
+        expect(h.tokenCalls).toBe(0)
+        expect(h.fetchNative).not.toHaveBeenCalled()
+    })
+
+    test('previews a continuation prompt only for an explicit Continue with assistant history', async () => {
+        const formated = [{ role: 'user', content: 'Write' }, { role: 'assistant', content: 'Once upon a time' }] as const
+        const args = requestArg({ previewBody: true, continue: true, formated: formated.map((m) => ({ ...m })) })
+        const preview = await requestModelPreset(args, deferredPreset())
+        expect(preview.type).toBe('success')
+        if (preview.type !== 'success') throw new Error(JSON.stringify(preview))
+        const { body } = JSON.parse(preview.result)
+        expect(body.input).toEqual([
+            { type: 'user_input', content: [{ type: 'text', text: 'Write' }] },
+            { type: 'model_output', content: [{ type: 'text', text: 'Once upon a time' }] },
+            { type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] },
+        ])
+        expect(body).not.toHaveProperty('previous_interaction_id')
+        expect(body).not.toHaveProperty('continuation_token')
+        expect(args.formated).toEqual(formated)
+        expect(await requestModelPreset({ ...args, continue: false }, deferredPreset())).toMatchObject({
+            type: 'fail', noRetry: true, result: expect.stringContaining('assistant prefills are unsupported'),
+        })
+    })
+
+    test('submits one durable Continue job with one application of the hooks; logs only safe provider details', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const hook = vi.fn(async (body: { generationConfig: Record<string, unknown> }, _type: string) =>
+            ({ ...body, generationConfig: { ...body.generationConfig, maxOutputTokens: 55 } }))
+        const interceptor = { id: 'deferred-test', callback: hook }
+        bodyIntercepterStore.push(interceptor)
+        const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+            if (url === '/api/model-jobs/batch') return jsonResponse({ jobId: 'deferred-id' })
+            if (url.endsWith('/claim')) return jsonResponse({})
+            if (url.endsWith('/stream')) return jsonResponse({
+                status: 'incomplete', steps: [
+                    { type: 'thought', summary: [{ type: 'text', text: 'Considered.' }] },
+                    { type: 'model_output', content: [{ type: 'text', text: 'Reply' }] },
+                ], usage: { total_input_tokens: 10, total_output_tokens: 2, total_thought_tokens: 3 },
+            })
+            if (url.endsWith('/deferred-id')) return jsonResponse({ id: 'deferred-id', status: 'done', batchResult: { url: `${jobsUrl}/google-id`, status: 200 } })
+            throw new Error(`Unexpected URL ${url}`)
+        })
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = fetchMock as typeof fetch
+        try {
+            const res = await requestModelPreset(requestArg({ realChatId: 'test-chat', escape: true, continue: true, formated: [
+                { role: 'user', content: 'Write' }, { role: 'assistant', content: 'Once upon a time' },
+            ] }), deferredPreset())
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(hook).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ contents: [
+                { role: 'user', parts: [{ text: 'Write' }] },
+                { role: 'model', parts: [{ text: 'Once upon a time' }] },
+                { role: 'user', parts: [{ text: '[Continue the last response]' }] },
+            ] }), 'preset_google-gemini')
+            const payload = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+            expect(payload).toMatchObject({
+                provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', jobsUrl,
+                model: 'gemini-4-argon', serviceAccountJson: SA_JSON, customId: expect.any(String),
+                generationId: 'gen-vertex-batch', chatId: 'test-chat', timeoutMs: 87_000_000,
+                escapeOutput: true, isContinue: true, body: { generation_config: { max_output_tokens: 55 } },
+            })
+            expect(payload.body.input.at(-1)).toEqual({ type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] })
+            for (const key of ['apiRoot', 'headers', 'output', 'modelPath']) expect(payload).not.toHaveProperty(key)
+            const result = await res.job.wait()
+            expect(result).toEqual({ type: 'success', result: '<Thoughts>\nConsidered.\n</Thoughts>\n\nReply', finishReason: 'incomplete' })
+            const rows = h.recordRequestLog.mock.calls.map(([row]) => row)
+            expect(rows).toMatchObject([
+                { url: jobsUrl, method: 'POST', route: 'job' },
+                { url: `${jobsUrl}/google-id`, method: 'GET', route: 'job', outputTokens: 5, reasoningTokens: 3 },
+            ])
+            expect(JSON.stringify(rows)).not.toMatch(/private_key|Authorization|ya29\./i)
+            expect(h.tokenCalls).toBe(0)
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally {
+            globalThis.fetch = originalFetch
+            bodyIntercepterStore.splice(bodyIntercepterStore.indexOf(interceptor), 1)
+        }
+    })
+
+    test('rejects invalid media, wrong auth, regional and conflicting inputs instead of silently falling back', async () => {
+        h.db = { nodeOnlyServerSideRequests: true }
+        const regional = deferredPreset()
+        regional.userValues.location = 'us-central1'
+        const conflict = deferredPreset()
+        conflict.customHeaders = { 'x-vertex-ai-llm-shared-request-type': 'batch' }
+        const apiKey = deferredPreset()
+        apiKey.profileSnapshot.auth = { ...apiKey.profileSnapshot.auth, kind: 'x-goog-api-key' }
+        const protectedTools = deferredPreset()
+        protectedTools.customBody = { tools: [{ name: 'private-tool' }] }
+        const argument = () => requestArg({ realChatId: 'test-chat' })
+        const transport = vi.fn()
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = transport
+        try {
+            for (const [preset, message] of [
+                [regional, 'global endpoint'], [conflict, 'conflicting Shared Request Type'],
+                [apiKey, 'Google service account'], [protectedTools, 'tools are controlled'],
+            ] as const) {
+                expect(await requestModelPreset(argument(), preset)).toMatchObject({ type: 'fail', noRetry: true, result: expect.stringContaining(message) })
+            }
+            expect(await requestModelPreset(requestArg({ realChatId: 'test-chat', formated: [
+                { role: 'user', content: 'Hi', multimodals: [{ type: 'image', base64: 'data:image/svg+xml;base64,AAAA' }] },
+            ] }), deferredPreset())).toMatchObject({ type: 'fail', noRetry: true, result: expect.stringContaining('inlineData.mimeType') })
+            h.db = { nodeOnlyServerSideRequests: false }
+            expect(await requestModelPreset(argument(), deferredPreset())).toMatchObject({ type: 'fail', noRetry: true })
+            expect(transport).not.toHaveBeenCalled()
+            expect(h.tokenCalls).toBe(0)
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('awaits auxiliary requests and preset tests under isolated server job IDs', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: true }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url.endsWith('/batch')) { created.push(JSON.parse(String(init?.body))); return jsonResponse({ jobId: `job-${created.length}` }) }
+            if (url.endsWith('/claim')) return jsonResponse({})
+            if (url.endsWith('/stream')) return jsonResponse({ status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"answer":"OK"}' }] }] })
+            return jsonResponse({ id: url.split('/').at(-1), status: 'done' })
+        }) as typeof fetch
+        try {
+            const preset = deferredPreset()
+            preset.userValues.endpointUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/publishers/google/models'
+            preset.customHeaders = { 'x-goog-user-project': 'quota-proj' }
+            preset.customBody = { generationConfig: { topK: 32 }, safetySettings: [] }
+            preset.additionalParamsText = 'header::X-My-Proxy-Option=test'
+            preset.deferredOmitUnsupportedSampling = true
+            preset.promptCaching = { enabled: true }
+            const res = await requestModelPreset(requestArg({ realChatId: 'main-chat-id', chatId: 'main-gen-id',
+                schema: 'interface Output {\nanswer: string\n}', extractJson: 'answer', formated: [{
+                    role: 'user', content: 'Read attached', multimodals: [{ type: 'audio', base64: 'data:application/pdf;base64,cHJpdmF0ZQ==' }],
+                }],
+            }), preset, null, 'memory')
+            expect(res).toMatchObject({ type: 'success', result: 'OK', noRetry: true })
+            expect(h.confirm).toHaveBeenCalledTimes(1)
+            expect(h.confirm.mock.calls[0][0]).toContain('https://proxy.example.com/vertex/v1')
+            expect(h.confirm.mock.calls[0][0]).not.toContain('private_key')
+            expect(globalThis.localStorage?.getItem('risu.vertexCustomBases.v2')).toContain('https://proxy.example.com/vertex/v1')
+            expect(created[0]).toMatchObject({ kind: 'aux', chatId: expect.stringMatching(/^aux-/),
+                jobsUrl: 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/interactions',
+                headers: { 'x-goog-user-project': 'quota-proj', 'X-My-Proxy-Option': 'test' },
+                body: { response_format: { type: 'text', mime_type: 'application/json', schema: { type: 'object' } },
+                    input: [{ type: 'user_input', content: [{ type: 'text', text: 'Read attached' },
+                        { type: 'document', mime_type: 'application/pdf', data: 'cHJpdmF0ZQ==' }] }],
+                },
+            })
+            expect(created[0].chatId).toBe(created[0].generationId)
+            expect(created[0]).not.toHaveProperty('extractJson')
+            expect(created[0].body.response_format.schema).toMatchObject({
+                $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', required: ['answer'],
+            })
+            const preview = await requestModelPreset(requestArg({ previewBody: true }), preset)
+            expect(preview).toMatchObject({ type: 'success', result: expect.stringMatching(/generationConfig\.topK.*explicit prompt caching/) })
+            if (preview.type !== 'success') throw new Error(JSON.stringify(preview))
+            expect(preview.result).toContain('[REDACTED]')
+            expect(preview.result).not.toContain('"test"')
+            expect(JSON.stringify(h.recordRequestLog.mock.calls)).not.toMatch(/cHJpdmF0ZQ==|private_key|quota-proj|X-My-Proxy-Option":"test/)
+            expect(preset.customBody).toHaveProperty('generationConfig.topK', 32)
+            expect(await testModelPreset(deferredPreset(), 'preset test')).toMatchObject({ ok: true, message: '{"answer":"OK"}' })
+            expect(created[1]).toMatchObject({ kind: 'aux', chatId: expect.stringMatching(/^aux-/) })
+            expect(created[1].chatId).not.toBe(created[0].chatId)
+            expect(h.tokenCalls).toBe(0)
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('additionalParamsText overrides customBody native generation_config while preserving nested/plugin values', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-merged' })
+            }
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        const interceptor = {
+            id: 'deferred-merge-test',
+            callback: async (body: any) => ({
+                ...body,
+                generationConfig: {
+                    ...(body.generationConfig ?? {}),
+                    extra: { ...(body.generationConfig?.extra ?? {}), plugin: 'keep' },
+                },
+            }),
+        }
+        bodyIntercepterStore.push(interceptor)
+        try {
+            const preset = deferredPreset()
+            preset.customBody = {
+                generation_config: { max_output_tokens: 100, extra: { base: 'keep', drop: 'gone' } },
+            }
+            preset.additionalParamsText = [
+                'generationConfig.maxOutputTokens=300',
+                'generationConfig.extra.flag=true',
+                'generationConfig.extra.drop={{none}}',
+                'generationConfig.temperature=0.5',
+                'generation_config.temperature={{none}}',
+            ].join('\n')
+            const res = await requestModelPreset(requestArg({ realChatId: 'main-chat', chatId: 'main-gen' }), preset)
+            expect(res.type).toBe('job')
+            expect(created).toHaveLength(1)
+            expect(created[0].body.generation_config).toMatchObject({
+                max_output_tokens: 300,
+                extra: { base: 'keep', flag: true, plugin: 'keep' },
+            })
+            expect(created[0].body.generation_config.extra).not.toHaveProperty('drop')
+            expect(created[0].body.generation_config).not.toHaveProperty('temperature')
+
+            const preview = await requestModelPreset(requestArg({ previewBody: true }), preset)
+            expect(preview.type).toBe('success')
+            if (preview.type !== 'success') throw new Error(JSON.stringify(preview))
+            const previewBody = JSON.parse(preview.result).body
+            expect(previewBody.generation_config).toMatchObject({
+                max_output_tokens: 300,
+                extra: { base: 'keep', flag: true },
+            })
+            expect(previewBody.generation_config.extra).not.toHaveProperty('drop')
+            expect(previewBody.generation_config.extra).not.toHaveProperty('plugin')
+            expect(previewBody.generation_config).not.toHaveProperty('temperature')
+        } finally {
+            bodyIntercepterStore.splice(bodyIntercepterStore.indexOf(interceptor), 1)
+            globalThis.fetch = originalFetch
+        }
+    })
+
+    test('fails closed before any online Vertex request when final headers select Deferred but the detector missed it', async () => {
+        h.db = { nodeOnlyServerSideRequests: false, showRequestStatus: false }
+        h.forceDeferredFalse = true
+        const originalFetch = globalThis.fetch
+        const globalFetch = vi.fn()
+        globalThis.fetch = globalFetch as unknown as typeof fetch
+        h.fetchNative.mockImplementation(async () => {
+            throw new Error('provider transport must not run')
+        })
+        try {
+            const preset = deferredPreset()
+            preset.useStreaming = true
+            const main = await requestModelPreset(requestArg({ realChatId: 'main-chat', chatId: 'main-gen' }), preset)
+            expect(main).toMatchObject({
+                type: 'fail', noRetry: true,
+                result: expect.stringMatching(/Deferred request to the ordinary online endpoint/),
+            })
+            const testResult = await testModelPreset(preset, 'hello')
+            expect(testResult).toMatchObject({
+                ok: false,
+                message: expect.stringMatching(/Deferred request to the ordinary online endpoint/),
+            })
+            const streaming = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen', useStreaming: true,
+            }), preset)
+            expect(streaming.type).toBe('streaming')
+            if (streaming.type === 'streaming') {
+                const reader = streaming.result.getReader()
+                await expect(reader.read()).rejects.toThrow(/Deferred request to the ordinary online endpoint/)
+            }
+            expect(globalFetch).not.toHaveBeenCalled()
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally {
+            h.forceDeferredFalse = false
+            h.fetchNative.mockReset()
+            globalThis.fetch = originalFetch
+        }
+    })
+
+    test('a body hook value wins over older customBody/additionalParams generation config values', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-hook-wins' })
+            }
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        const interceptor = {
+            id: 'deferred-hook-wins',
+            callback: async (body: any) => ({
+                ...body,
+                generationConfig: { ...(body.generationConfig ?? {}), maxOutputTokens: 500 },
+            }),
+        }
+        bodyIntercepterStore.push(interceptor)
+        try {
+            const preset = deferredPreset()
+            preset.customBody = { generation_config: { max_output_tokens: 100, extra: { base: 'keep' } } }
+            preset.additionalParamsText = 'generationConfig.maxOutputTokens=300\ngenerationConfig.extra.flag=true'
+            const res = await requestModelPreset(requestArg({ realChatId: 'main-chat', chatId: 'main-gen' }), preset)
+            expect(res.type).toBe('job')
+            expect(created[0].body.generation_config).toMatchObject({
+                max_output_tokens: 500,
+                extra: { base: 'keep', flag: true },
+            })
+        } finally {
+            bodyIntercepterStore.splice(bodyIntercepterStore.indexOf(interceptor), 1)
+            globalThis.fetch = originalFetch
+        }
+    })
+
+    test('runs a main tool chain on real chat/generation ids, claiming each action before MCP execution', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const tool = {
+            name: 'Dice', description: 'Roll a die',
+            inputSchema: {
+                type: 'object', additionalProperties: false,
+                properties: { sides: { type: 'number', minimum: 1, maximum: 100 } },
+                required: ['sides'],
+            },
+        }
+        const created: any[] = []
+        const calls: string[] = []
+        const actionJournal = {
+            status: 'requires_action', id: 'interaction-private',
+            steps: [{ type: 'function_call', id: 'call-private', name: 'Dice', arguments: { sides: 6 } }],
+        }
+        const finalJournal = {
+            status: 'completed',
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Done.' }] }],
+            usage: { total_input_tokens: 5, total_output_tokens: 1 },
+        }
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push(`${method} ${url}`)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: `job-${created.length}` })
+            }
+            if (/\/api\/model-jobs\/job-\d+\/claim$/.test(url)) return jsonResponse({ success: true, claimed: true })
+            if (/\/api\/model-jobs\/job-\d+\/stream$/.test(url)) {
+                return jsonResponse(url.includes('/job-1/') ? actionJournal : finalJournal)
+            }
+            if (/\/api\/model-jobs\/job-\d+$/.test(url)) {
+                return jsonResponse({ id: url.split('/').at(-1), status: 'done' })
+            }
+            throw new Error(`unexpected ${method} ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: 'SECRET-TOOL-RESULT' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen', tools: [tool],
+            }), preset)
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toMatchObject({ type: 'success', result: 'Done.' })
+
+            expect(h.callTool).toHaveBeenCalledTimes(1)
+            expect(h.callTool).toHaveBeenCalledWith('Dice', { sides: 6 })
+            expect(created).toHaveLength(2)
+            for (const body of created) {
+                expect(body).toMatchObject({
+                    kind: 'main', chatId: 'main-chat', generationId: 'main-gen', toolUse: true,
+                    body: { tools: [{ type: 'function', name: 'Dice', description: 'Roll a die', parameters: tool.inputSchema }] },
+                })
+            }
+            expect(created[0]).not.toHaveProperty('previousJobId')
+            expect(created[0].body.input).toEqual([
+                { type: 'user_input', content: [{ type: 'text', text: 'Reply with exactly: batch ok' }] },
+            ])
+            expect(created[1]).toMatchObject({
+                previousJobId: 'job-1',
+                body: {
+                    previous_interaction_id: 'interaction-private',
+                    input: [{
+                        type: 'function_result', call_id: 'call-private', name: 'Dice',
+                        result: [{ type: 'text', text: 'SECRET-TOOL-RESULT' }],
+                    }],
+                },
+            })
+            expect(created[1].body).not.toHaveProperty('system_instruction')
+            expect(created[1].body).not.toHaveProperty('instructions')
+            expect(calls.filter((call) => call.startsWith('POST /api/model-jobs/job-') && call.endsWith('/claim'))).toHaveLength(2)
+
+            const logged = JSON.stringify(h.recordRequestLog.mock.calls)
+            expect(logged).toContain('[tool results omitted]')
+            expect(logged).toContain('[tool actions omitted]')
+            for (const secret of ['call-private', 'interaction-private', 'SECRET-TOOL-RESULT']) {
+                expect(logged).not.toContain(secret)
+            }
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('a tool action whose exclusive claim is lost fails closed with no MCP call or continuation', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-stale' })
+            }
+            if (url === '/api/model-jobs/job-stale') return jsonResponse({ id: 'job-stale', status: 'done' })
+            if (url === '/api/model-jobs/job-stale/stream') return jsonResponse({
+                status: 'requires_action', id: 'interaction-1',
+                steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+            })
+            if (url === '/api/model-jobs/job-stale/claim') return jsonResponse({ success: true, claimed: false })
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: 'NEVER' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                tools: [{ name: 'Dice', description: 'Roll a die', inputSchema: { type: 'object' } }],
+            }), preset)
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toEqual({
+                type: 'fail', result: 'Gemini Deferred tool action is no longer available',
+            })
+            expect(h.callTool).not.toHaveBeenCalled()
+            expect(created).toHaveLength(1)
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('auxiliary tool chains stay kind aux with isolated chat ids and a fresh generation per turn', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const created: any[] = []
+        const calls: string[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push(`${method} ${url}`)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: `job-aux-${created.length}` })
+            }
+            if (/\/api\/model-jobs\/job-aux-\d+\/claim$/.test(url)) return jsonResponse({ success: true, claimed: true })
+            if (/\/api\/model-jobs\/job-aux-\d+\/stream$/.test(url)) return jsonResponse(url.includes('/job-aux-1/') ? {
+                status: 'requires_action', id: 'interaction-1',
+                steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+            } : {
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'OK' }] }],
+            })
+            if (/\/api\/model-jobs\/job-aux-\d+$/.test(url)) return jsonResponse({ id: url.split('/').at(-1), status: 'done' })
+            throw new Error(`unexpected ${method} ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: '4' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                tools: [{ name: 'Dice', description: 'Roll a die', inputSchema: { type: 'object' } }],
+            }), preset, null, 'memory')
+            expect(res).toMatchObject({ type: 'success', result: 'OK', noRetry: true })
+            expect(created).toHaveLength(2)
+            for (const body of created) {
+                expect(body).toMatchObject({ kind: 'aux', toolUse: true, chatId: expect.stringMatching(/^aux-/) })
+                expect(body.chatId).not.toBe('main-chat')
+                expect(body.generationId).not.toBe('main-gen')
+            }
+            expect(created[0].chatId).toBe(created[0].generationId)
+            expect(created[1].chatId).toBe(created[0].chatId)
+            expect(created[1].generationId).not.toBe(created[0].generationId)
+            expect(created[1].previousJobId).toBe('job-aux-1')
+            expect(h.callTool).toHaveBeenCalledTimes(1)
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('a cancel/claim race (409) fails closed with no MCP call or follow-up batch', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const preset = deferredPreset()
+        preset.toolUse = true
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-canceled' })
+            }
+            if (url === '/api/model-jobs/job-canceled') return jsonResponse({ id: 'job-canceled', status: 'done' })
+            if (url === '/api/model-jobs/job-canceled/stream') return jsonResponse({
+                status: 'requires_action', id: 'interaction-1',
+                steps: [{ type: 'function_call', id: 'call-1', name: 'Dice', arguments: { sides: 6 } }],
+            })
+            if (url === '/api/model-jobs/job-canceled/claim') return jsonResponse({ error: 'Job was canceled' }, 409)
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        try {
+            h.callTool.mockResolvedValue([{ type: 'text', text: 'NEVER' }])
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                tools: [{ name: 'Dice', description: 'Roll a die', inputSchema: { type: 'object' } }],
+            }), preset)
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toEqual({
+                type: 'fail', result: 'Gemini Deferred tool action claim failed',
+            })
+            expect(h.callTool).not.toHaveBeenCalled()
+            expect(created).toHaveLength(1)
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('old tool-marker history is sent as a neutral placeholder and never re-executes tools', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const created: any[] = []
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            if (url === '/api/model-jobs/batch') {
+                created.push(JSON.parse(String(init?.body)))
+                return jsonResponse({ jobId: 'job-history' })
+            }
+            if (url === '/api/model-jobs/job-history') return jsonResponse({ id: 'job-history', status: 'done' })
+            if (url === '/api/model-jobs/job-history/stream') return jsonResponse({
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'OK' }] }],
+            })
+            if (url === '/api/model-jobs/job-history/claim') return jsonResponse({ success: true, claimed: true })
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        try {
+            const res = await requestModelPreset(requestArg({
+                realChatId: 'main-chat', chatId: 'main-gen',
+                formated: [
+                    { role: 'user', content: 'Roll' },
+                    { role: 'assistant', content: 'Sure <tool_call>{"name":"Dice","id":"old-call","arg":{"sides":6}}</tool_call> rolled 4.' },
+                ],
+                continue: true,
+            }), deferredPreset())
+            expect(res.type).toBe('job')
+            if (res.type !== 'job') throw new Error(JSON.stringify(res))
+            expect(await res.job.wait()).toMatchObject({ type: 'success', result: 'OK' })
+            expect(created[0].body.input).toEqual([
+                { type: 'user_input', content: [{ type: 'text', text: 'Roll' }] },
+                { type: 'model_output', content: [{ type: 'text', text: 'Sure [Tool ran on a previous turn] rolled 4.' }] },
+                { type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] },
+            ])
+            expect(h.callTool).not.toHaveBeenCalled()
+        } finally { globalThis.fetch = originalFetch }
+    })
+
+    test('an older server does not trigger a browser-side retry or online fallback', async () => {
+        h.db = { nodeOnlyServerSideRequests: true }
+        const transport = vi.fn(async () => jsonResponse({}, 404))
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = transport
+        try {
+            expect(await requestModelPreset(requestArg({ realChatId: 'test-chat' }), deferredPreset()))
+                .toMatchObject({ type: 'fail', noRetry: true, result: expect.stringContaining('Deferred support') })
+            expect(transport).toHaveBeenCalledTimes(1)
+            expect(h.tokenCalls).toBe(0)
+            expect(h.fetchNative).not.toHaveBeenCalled()
+        } finally { globalThis.fetch = originalFetch }
+    })
+})
+
+describe('requestModelPreset — custom Vertex gateway confirmation and transport', () => {
+    test('confirms custom HTTPS bases once locally and re-prompts when the base changes', async () => {
+        expect(await confirmCustomVertexEndpoint('https://aiplatform.googleapis.com/v1')).toBe(true)
+        expect(h.confirm).not.toHaveBeenCalled()
+        localStorage.setItem('risu.vertexCustomBases.v1', JSON.stringify(['https://proxy.example.com/vertex/v1']))
+        h.confirm.mockReturnValueOnce(true)
+        expect(await confirmCustomVertexEndpoint('https://proxy.example.com/vertex/v1')).toBe(true)
+        expect(h.confirm).toHaveBeenCalledTimes(1)
+        expect(h.confirm.mock.calls[0][0]).toContain('https://proxy.example.com/vertex/v1')
+        expect(h.confirm.mock.calls[0][0]).toMatch(/OAuth access token/)
+        expect(h.confirm.mock.calls[0][0]).not.toMatch(/private_key|private key/i)
+        expect(globalThis.localStorage?.getItem('risu.vertexCustomBases.v2')).toContain('https://proxy.example.com/vertex/v1')
+        expect(await confirmCustomVertexEndpoint('https://proxy.example.com/vertex/v1/')).toBe(true)
+        expect(h.confirm).toHaveBeenCalledTimes(1)
+        h.confirm.mockReturnValueOnce(false)
+        expect(await confirmCustomVertexEndpoint('https://proxy.example.com/other/v1')).toBe(false)
+        expect(h.confirm).toHaveBeenCalledTimes(2)
+    })
+
+    test('concurrent Deferred destinations cannot share a confirmation or use the app-wide Yes', async () => {
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        const presetAt = (host: string) => {
+            const preset = deferredPreset()
+            preset.profileSnapshot.schema.push({ key: 'endpointUrl', label: 'Endpoint', type: 'string',
+                mapsTo: { target: 'custom', path: 'endpointUrl' } })
+            preset.userValues.endpointUrl = `https://${host}/v1/projects/demo-proj/locations/global/publishers/google/models`
+            return preset
+        }
+        const submit = vi.fn(async (_input: unknown, _init?: RequestInit) => jsonResponse({ jobId: 'confirmed-job' }))
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = submit as typeof fetch
+        h.confirm.mockImplementation((message: string) => {
+            // An unrelated app modal completion must never approve this base.
+            alertStore.set({ type: 'none', msg: 'yes' })
+            return message.includes('allowed.example.com')
+        })
+        try {
+            const denied = presetAt('denied.example.com')
+            expect(await requestModelPreset(requestArg({ previewBody: true }), denied)).toMatchObject({ type: 'success' })
+            expect(h.confirm).not.toHaveBeenCalled()
+            expect(submit).not.toHaveBeenCalled()
+            const [approved, declined] = await Promise.all([
+                requestModelPreset(requestArg({ realChatId: 'allowed-chat' }), presetAt('allowed.example.com')),
+                requestModelPreset(requestArg({ realChatId: 'denied-chat' }), denied),
+            ])
+            expect(approved).toMatchObject({ type: 'job' })
+            expect(declined).toMatchObject({ type: 'fail', noRetry: true })
+            expect(h.confirm).toHaveBeenCalledTimes(2)
+            expect(submit).toHaveBeenCalledTimes(1)
+            expect(JSON.parse(String(submit.mock.calls[0][1]?.body)).jobsUrl).toContain('https://allowed.example.com/')
+            expect(localStorage.getItem('risu.vertexCustomBases.v2')).not.toContain('denied.example.com')
+            h.confirm.mockImplementation(() => { throw new Error('confirmation unavailable') })
+            expect(await confirmCustomVertexEndpoint('https://denied.example.com/v1')).toBe(false)
+        } finally {
+            alertStore.set({ type: 'none', msg: '' })
+            globalThis.fetch = originalFetch
+        }
+    })
+
+    test('a declined live Batch gateway never starts the OAuth exchange or upload', async () => {
+        const preset = vertexPreset({ sharedRequestType: 'batch', batchOutputUri: 'gs://farm-bucket/risu-batch' })
+        preset.profileSnapshot.schema.push({ key: 'endpointUrl', type: 'string', label: 'Endpoint',
+            mapsTo: { target: 'custom', path: 'endpointUrl' } })
+        preset.userValues.endpointUrl = 'https://proxy.example.com/$&/v1/projects/demo-proj/locations/global/publishers/google/models'
+        h.confirm.mockReturnValue(false)
+        expect(await requestModelPreset(requestArg(), preset)).toMatchObject({ type: 'fail', noRetry: true })
+        expect(h.confirm.mock.calls[0][0]).toContain('https://proxy.example.com/$&/v1')
+        expect(h.tokenCalls).toBe(0)
+        expect(h.fetchNative).not.toHaveBeenCalled()
+    })
+
+    test('browser Vertex Batch custom gateways use redirect:error and keep custom headers off GCS', async () => {
+        h.db = { nodeOnlyServerSideRequests: false, showRequestStatus: false }
+        const preset = vertexPreset({ sharedRequestType: 'batch', batchOutputUri: 'gs://farm-bucket/risu-batch' })
+        ;(preset.profileSnapshot.schema as any[]).push({
+            key: 'endpointUrl', type: 'string', label: 'Endpoint',
+            mapsTo: { target: 'custom', path: 'endpointUrl' },
+        })
+        preset.userValues.endpointUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/publishers/google/models'
+        preset.customHeaders = { 'X-My-Proxy-Option': 'test' }
+        const jobsUrl = 'https://proxy.example.com/vertex/v1/projects/demo-proj/locations/global/batchPredictionJobs'
+        const originalFetch = globalThis.fetch
+        const fetchCalls: { url: string; init?: RequestInit }[] = []
+        globalThis.fetch = (async (input, init) => {
+            const url = String(input)
+            fetchCalls.push({ url, init })
+            if (url === jobsUrl) return jsonResponse({ name: JOB_NAME })
+            throw new Error(`unexpected ${url}`)
+        }) as typeof fetch
+        h.fetchNative.mockImplementation(async (url: string) => {
+            if (String(url).includes('/upload/storage/v1/')) return jsonResponse({ ok: true })
+            throw new Error(`unexpected native ${url}`)
+        })
+        try {
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-real' }), preset)
+            expect(res.type).toBe('job')
+            const create = fetchCalls.find((call) => call.url === jobsUrl)
+            expect(create?.init?.redirect).toBe('error')
+            expect((create?.init?.headers as Record<string, string>)['X-My-Proxy-Option']).toBe('test')
+            expect(fetchCalls.some((call) => call.url === '/proxy2')).toBe(false)
+            expect(h.fetchNative.mock.calls.some(([url]) => String(url) === jobsUrl)).toBe(false)
+            const upload = h.fetchNative.mock.calls.find(([url]) => String(url).includes('/upload/storage/v1/'))
+            expect(upload).toBeDefined()
+            expect((upload?.[1] as { headers?: Record<string, string> })?.headers).not.toHaveProperty('X-My-Proxy-Option')
+            expect(h.confirm).toHaveBeenCalledTimes(1)
+            expect(h.confirm.mock.calls[0][0]).toContain('https://proxy.example.com/vertex/v1')
+        } finally {
+            globalThis.fetch = originalFetch
+            h.fetchNative.mockReset()
         }
     })
 })

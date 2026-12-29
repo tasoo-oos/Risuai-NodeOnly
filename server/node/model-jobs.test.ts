@@ -167,6 +167,7 @@ describe('model-jobs', () => {
             maxContext: 32768,
             decoupledStreaming: true,
             escapeOutput: true,
+            isContinue: false,
         })
         expect(status).toBe(200)
         const jobId = json.jobId as string
@@ -191,6 +192,7 @@ describe('model-jobs', () => {
             maxContext: 32768,
             decoupledStreaming: true,
             escapeOutput: true,
+            isContinue: false,
         })
 
         // Header capture: upstream status + content-type mirrored on the stream.
@@ -217,9 +219,11 @@ describe('model-jobs', () => {
         const jobId = json.jobId as string
         // No reader attached — the server must consume upstream on its own.
         const meta = await waitForStatus(base, jobId, ['done'])
-        // Post-processing flags default off when the client does not send them
-        // (older clients), so recovery treats the job as a plain run.
-        expect(meta).toMatchObject({ decoupledStreaming: false, escapeOutput: false })
+        // An older client did not send these flags. Omission must remain
+        // distinguishable from an explicit false for legacy recovery.
+        expect(meta.decoupledStreaming).toBeUndefined()
+        expect(meta.escapeOutput).toBeUndefined()
+        expect(meta.isContinue).toBeUndefined()
 
         const streamRes = await fetch(`${base}/api/model-jobs/${jobId}/stream`, {
             headers: { 'risu-auth': AUTH_TOKEN },
@@ -283,6 +287,9 @@ describe('model-jobs', () => {
         const second = await createJob({ chatId })
         expect(second.status).toBe(409)
         expect(second.json.jobId).toBe(first.json.jobId)
+        expect(second.json.generationId).toBe('gen-1')
+        expect(second.json).not.toHaveProperty('code')
+        expect(second.json).not.toHaveProperty('retryable')
 
         // Different chat is unaffected.
         const other = await createJob({ chatId: 'chat-guard-other' })
@@ -443,6 +450,68 @@ describe('model-jobs', () => {
         await waitForStatus(base, noBody.json.jobId, ['done'])
     })
 
+    it('rejects stale Vertex Deferred relay requests before any upstream work', async () => {
+        const modelBase = `${upstreamUrl}/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon`
+        const activeBefore = store.listJobs('active').length
+        const variants: Record<string, string>[] = [
+            { 'X-Vertex-AI-LLM-Shared-Request-Type': 'Deferred' },
+            { 'x-vertex-ai-llm-shared-request-type': ' flex, deferred ' },
+            {
+                'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
+                'x-vertex-ai-llm-shared-request-type': ' Deferred, priority ',
+            },
+        ]
+        for (const headers of variants) {
+            for (const kind of ['main', 'aux']) {
+                upstream.lastReq = null
+                const { status, json } = await createJob({
+                    targetUrl: `${modelBase}:generateContent`,
+                    headers,
+                    adapterKind: 'google-gemini',
+                    kind,
+                    generationId: `gen-misroute-${kind}`,
+                })
+                expect(status, `${kind} ${JSON.stringify(headers)}`).toBe(409)
+                expect(json).toMatchObject({ code: 'deferred_misroute', retryable: false })
+                expect(json.error).toContain('batch job endpoint')
+                expect(json).not.toHaveProperty('jobId')
+                expect(json).not.toHaveProperty('generationId')
+                expect(upstream.lastReq).toBeNull()
+            }
+        }
+        for (const suffix of [':streamGenerateContent?alt=sse', '%3AgenerateContent']) {
+            upstream.lastReq = null
+            const { status, json } = await createJob({
+                targetUrl: `${modelBase}${suffix}`,
+                headers: { 'X-Vertex-AI-LLM-Shared-Request-Type': 'deferred' },
+                adapterKind: 'google-gemini',
+            })
+            expect(status, suffix).toBe(409)
+            expect(json.code).toBe('deferred_misroute')
+            expect(upstream.lastReq).toBeNull()
+        }
+        expect(store.listJobs('active').length).toBe(activeBefore)
+    })
+
+    it('leaves non-deferred Vertex generateContent relay requests working', async () => {
+        upstream.chunks = ['data: allowed\n\n']
+        upstream.delayMs = 10
+        upstream.hang = false
+        upstream.lastReq = null
+        const { status, json } = await createJob({
+            targetUrl: `${upstreamUrl}/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon:generateContent`,
+            headers: {
+                'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
+                authorization: `Bearer ${SECRET_KEY}`,
+            },
+            adapterKind: 'google-gemini',
+        })
+        expect(status).toBe(200)
+        expect(json.jobId).toBeTruthy()
+        await waitForStatus(base, json.jobId, ['done'])
+        expect(upstream.lastReq!.headers['x-vertex-ai-llm-shared-request-type']).toBe('flex')
+    })
+
     it('GET /api/model-jobs requires an active or unclaimed filter', async () => {
         const res = await fetch(`${base}/api/model-jobs`, {
             headers: { 'risu-auth': AUTH_TOKEN },
@@ -453,6 +522,32 @@ describe('model-jobs', () => {
         })
         expect(active.status).toBe(200)
         expect(Array.isArray((await active.json()).jobs)).toBe(true)
+    })
+
+    it('sets Cache-Control: no-store on model-job list, status, result and claim responses', async () => {
+        upstream.chunks = ['data: hang\n\n']
+        upstream.delayMs = 20
+        upstream.hang = true
+        const created = await createJob({ chatId: 'chat-no-store' })
+        expect(created.status).toBe(200)
+        const jobId = created.json.jobId
+        const headers = { 'risu-auth': AUTH_TOKEN }
+        try {
+            const list = await fetch(`${base}/api/model-jobs?active=1`, { headers })
+            expect(list.headers.get('cache-control')).toContain('no-store')
+            const status = await fetch(`${base}/api/model-jobs/${jobId}`, { headers })
+            expect(status.headers.get('cache-control')).toContain('no-store')
+            expect((await status.json()).status).toBe('running')
+            const claim = await fetch(`${base}/api/model-jobs/${jobId}/claim`, { method: 'POST', headers })
+            expect(claim.headers.get('cache-control')).toContain('no-store')
+            const stream = await fetch(`${base}/api/model-jobs/${jobId}/stream`, { headers })
+            expect(stream.headers.get('cache-control')).toContain('no-store')
+            await stream.body?.cancel()
+        } finally {
+            await fetch(`${base}/api/model-jobs/${jobId}`, { method: 'DELETE', headers })
+            await waitForStatus(base, jobId, ['aborted'])
+            upstream.hang = false
+        }
     })
 
     it('aux jobs skip the per-chat guard and never appear in the active list', async () => {
@@ -837,7 +932,7 @@ describe('model-jobs streamJob backpressure and safety', () => {
         }
     })
 
-    it('persists escapeOutput and decoupledStreaming and migrates pre-existing DBs', async () => {
+    it.each([false, true])('persists recovery flags when migrating an existing DB (earlier batch schema: %s)', async (earlierBatchSchema) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-hooks-'))
         const raw = require('better-sqlite3')
         const legacyDb = new raw(path.join(dir, 'model-jobs.db'))
@@ -855,6 +950,7 @@ describe('model-jobs streamJob backpressure and safety', () => {
                 input_tokens INTEGER,
                 output_tokens INTEGER,
                 max_context INTEGER,
+                ${earlierBatchSchema ? 'escape_output INTEGER NOT NULL DEFAULT 0, decoupled_streaming INTEGER NOT NULL DEFAULT 0,' : ''}
                 status TEXT NOT NULL,
                 upstream_status INTEGER,
                 content_type TEXT,
@@ -877,9 +973,15 @@ describe('model-jobs streamJob backpressure and safety', () => {
         const port = await listen(server)
         try {
             const legacy = store.getJob('legacy-1')
-            expect(legacy?.escapeOutput).toBeUndefined()
-            expect(legacy?.decoupledStreaming).toBeUndefined()
+            const expectedMissingFlag = earlierBatchSchema ? false : undefined
+            expect(legacy?.escapeOutput).toBe(expectedMissingFlag)
+            expect(legacy?.decoupledStreaming).toBe(expectedMissingFlag)
             expect(legacy?.isContinue).toBeUndefined()
+
+            const omitted = store.createJob({ targetUrl: `http://127.0.0.1:${port}/v1/chat`, chatId: 'chat-omitted' })
+            expect(omitted.error).toBeUndefined()
+            await omitted.runPromise
+            expect(store.getJob(omitted.jobId)?.escapeOutput).toBe(expectedMissingFlag)
 
             const created = store.createJob({
                 targetUrl: `http://127.0.0.1:${port}/v1/chat`,

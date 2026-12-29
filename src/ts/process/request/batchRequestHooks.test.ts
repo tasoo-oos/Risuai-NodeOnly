@@ -250,18 +250,25 @@ function addInterceptor(edit: (body: any) => void): string[] {
 describe('Model Preset batch requests run body interceptors', () => {
     test('Anthropic server batch: the batch params carry the intercepted body', async () => {
         h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
-        const types = addInterceptor((body) => { body.metadata = { user_id: 'plugin' } })
+        const types = addInterceptor((body) => {
+            body.metadata = { user_id: 'plugin' }
+            body.model = 'a-different-model'
+            body.apiKey = 'a-different-key'
+        })
         const server = captureServerBatch()
         try {
-            const res = await requestModelPreset(requestArg({ realChatId: 'chat-1', escape: true }), anthropicBatchPreset())
+            const res = await requestModelPreset(requestArg({ realChatId: 'chat-1', escape: true, continue: true }), anthropicBatchPreset())
             expect(res.type).toBe('job')
             expect(types).toEqual(['preset_anthropic-messages'])
             expect(server.calls).toHaveLength(1)
             const params = JSON.parse(server.calls[0].body).requests[0].params
             expect(params.metadata).toEqual({ user_id: 'plugin' })
+            expect(params.model).toBe('claude-test')
+            expect(params).not.toHaveProperty('apiKey')
             expect(params).not.toHaveProperty('service_tier')
             // Recorded so recovery escapes the answer like the live mapping.
             expect(server.calls[0].escapeOutput).toBe(true)
+            expect(server.calls[0].isContinue).toBe(true)
         } finally {
             server.restore()
         }
