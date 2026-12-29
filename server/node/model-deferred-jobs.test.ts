@@ -131,36 +131,50 @@ describe('durable Gemini Deferred interactions', () => {
         }
         const newAnswer = {
             ...answer('new answer'), signature: 'private-output-token',
-            content: [...answer('new answer').content, { type: 'inlineData', mimeType: 'image/png', data: 'private-output-image' }],
+            content: [...answer('new answer').content, { type: 'image', mime_type: 'image/png', data: 'b3V0cHV0' }],
         }
         const metadata = {
             id: ID, model: MODEL, object: 'interaction',
             created: '2026-12-29T00:00:00Z', updated: '2026-12-29T00:00:01Z',
-            continuation_token: 'private-continuation', labels: { source: 'test' },
-            usage: { ...usage, private: 'private-usage', detail: [{}] },
         }
+        const headerValue = 'example-"gateway\\secret'
+        const media = newAnswer.content[1]
         const { fetchImpl, calls } = google({
-            [GET]: () => json({
-                ...metadata, status, input: body().input,
-                steps: [
-                    ...body().input.slice(0, 2), { type: 'thought', summary: [text('old thought')] }, body().input.at(-1),
-                    { type: 'system_input', content: [text('hidden step')] },
-                    newThought, newAnswer,
-                ],
-            }),
+            [GET]: (init) => {
+                const sent = new Headers(init?.headers)
+                const auth = sent.get('authorization')
+                const gatewayKey = sent.get('x-gateway-key')
+                return json({
+                    ...metadata, status, input: body().input,
+                    debug: { request_headers: { Authorization: auth, 'x-gateway-key': gatewayKey } },
+                    continuation_token: auth,
+                    usage: { ...usage, private: gatewayKey, detail: [{ auth }] },
+                    steps: [
+                        ...body().input.slice(0, 2), { type: 'thought', summary: [text('old thought')] }, body().input.at(-1),
+                        { type: 'system_input', content: [text('hidden step')] },
+                        { ...newThought, debug: { auth } },
+                        { ...newAnswer, content: [
+                            { ...text(`new answer ${auth} ${JSON.stringify(gatewayKey)}`), headers: { auth } },
+                            { ...media, request_headers: { 'x-gateway-key': gatewayKey } },
+                        ] },
+                    ],
+                })
+            },
         })
         const jobs = store(dir, fetchImpl)
-        const submitted = await jobs.createBatchJob(args({ timeoutMs: 60_000 }))
+        const submitted = await jobs.createBatchJob(args({ timeoutMs: 60_000, headers: { 'x-gateway-key': headerValue } }))
         expect(submitted.error).toBeUndefined()
         const job = await terminal(jobs, submitted.jobId)
         expect(job).toMatchObject({ status: 'done', batchProvider: PROVIDER, adapterKind: PROVIDER, model: MODEL })
         expect(job.batchDeadlineAt - job.createdAt).toBe((24 * 60 + 10) * 60_000)
         expect(job.batchSubmit).toMatchObject({ url: URL, method: 'POST', status: 200, success: true })
         expect(job.batchResult).toMatchObject({ url: GET, method: 'GET', status: 200 })
-        const journal = JSON.parse(fs.readFileSync(jobs.journalPath(job.id), 'utf8'))
-        expect(journal).toEqual({ ...metadata, status, steps: [newThought, newAnswer] })
-        expect(journal).not.toHaveProperty('input')
-        expect(JSON.stringify(journal)).not.toMatch(/prompt-private|old-private-answer|old thought|hidden step/)
+        const journalBody = fs.readFileSync(jobs.journalPath(job.id), 'utf8')
+        expect(JSON.parse(journalBody)).toEqual({ ...metadata, status, usage, steps: [
+            thought,
+            { type: 'model_output', content: [text('new answer [REDACTED] "[REDACTED]"'), media] },
+        ] })
+        expect(journalBody).not.toMatch(/prompt-private|old-private-answer|old thought|hidden step|private-bearer|gateway.*secret|request_headers/)
         expect(dbRow(dir, job.id)).toMatchObject({ batch_credential: null, target_origin: URL })
         for (const data of [submitted, job, dbRow(dir, job.id)]) {
             const serialized = JSON.stringify(data)

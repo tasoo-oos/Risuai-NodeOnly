@@ -4,7 +4,7 @@ import { toAdapterMessage } from './modelPresetMessages'
 import type { GeminiPreparedRequest } from 'src/ts/preset/adapter/googleGemini'
 import { isVertexDeferredHeaderValue, supportsVertexDeferredModel, VERTEX_SHARED_REQUEST_TYPE_HEADER } from 'src/ts/preset/registry/vertexBatchTier'
 import { vertexBatchEndpointFromChatUrl } from 'src/ts/preset/adapter/vertexEndpoint'
-import { isProtectedRequestHeader, isValidCustomHeaderValue } from 'src/ts/preset/adapter/buildRequest'
+import { isProtectedRequestHeader, isValidCustomHeaderValue, type AdditionalBodyOperation } from 'src/ts/preset/adapter/buildRequest'
 
 export const VERTEX_GEMINI_DEFERRED = 'vertex-gemini-deferred'
 export const VERTEX_DEFERRED_TIMEOUT_MS = (24 * 60 + 10) * 60_000
@@ -164,154 +164,61 @@ const GENERATION_CONFIG_KEYS: Record<string, string> = {
     routingConfig: 'routing_config',
     speechConfig: 'speech_config',
 }
-const GENERATION_CONFIG_KEYS_REVERSE: Record<string, string> = Object.fromEntries(
-    Object.entries(GENERATION_CONFIG_KEYS).map(([camel, native]) => [native, camel]),
-)
-
 function nativeGenerationKey(key: string): string {
-    return GENERATION_CONFIG_KEYS[key] ?? key
+    return Object.hasOwn(GENERATION_CONFIG_KEYS, key) ? GENERATION_CONFIG_KEYS[key] : key
 }
 
-function readPathValue(value: unknown, path: string[]): { has: boolean; value?: unknown } {
-    let current: unknown = value
-    for (const part of path) {
-        if (current === null || typeof current !== 'object' || Array.isArray(current)
-            || !Object.prototype.hasOwnProperty.call(current, part)) {
-            return { has: false }
+const DEFERRED_PARAMETER_ROOTS = ['generationConfig', 'generation_config', 'response_format']
+
+/** Diff raw hook bodies, then replay only actual edits, after the user's operations.
+ * Keep path segments separate so literal dots and schema keys remain data. */
+export function deferredParameterEdits(before: Record<string, unknown>, after: Record<string, unknown>): AdditionalBodyOperation[] {
+    const edits: AdditionalBodyOperation[] = []
+    function diff(pre: Record<string, unknown>, post: Record<string, unknown>, path: string[], keys: Iterable<string>) {
+        for (const key of keys) {
+            const next = [...path, key]
+            if (!Object.hasOwn(post, key)) {
+                if (Object.hasOwn(pre, key)) {
+                    const generation = path.length === 0 && key !== 'response_format' && object(pre[key])
+                    if (generation) diff(generation, {}, next, Object.keys(generation))
+                    else edits.push({ kind: 'delete', path: next })
+                }
+                continue
+            }
+            if (!Object.hasOwn(pre, key)) {
+                edits.push({ kind: 'set', path: next, value: post[key] })
+                continue
+            }
+            if (Object.is(pre[key], post[key])) continue
+            const preObject = object(pre[key])
+            const postObject = object(post[key])
+            if (preObject && postObject) {
+                diff(preObject, postObject, next, new Set([...Object.keys(preObject), ...Object.keys(postObject)]))
+            } else if (JSON.stringify(pre[key]) !== JSON.stringify(post[key])) {
+                edits.push({ kind: 'set', path: next, value: post[key] })
+            }
         }
-        current = (current as Record<string, unknown>)[part]
     }
-    return { has: true, value: current }
+    diff(before, after, [], DEFERRED_PARAMETER_ROOTS)
+    return edits
 }
 
-function generationConfigAliasPaths(path: string): string[][] {
-    const parts = path.split('.')
-    if (parts[0] !== 'generationConfig' && parts[0] !== 'generation_config') return [parts]
-    if (parts[0] === 'generationConfig' && parts[1] === 'thinkingConfig' && parts.length === 3) {
-        const mapped = parts[2] === 'includeThoughts' ? 'thinking_summaries'
-            : parts[2] === 'thinkingLevel' ? 'thinking_level'
-                : parts[2] === 'thinkingBudget' ? 'thinking_budget' : undefined
-        if (mapped) return [parts, ['generation_config', mapped]]
-    }
-    const other = [...parts]
-    other[0] = parts[0] === 'generationConfig' ? 'generation_config' : 'generationConfig'
-    if (parts.length >= 2) {
-        const key = parts[1]
-        other[1] = parts[0] === 'generationConfig'
-            ? (GENERATION_CONFIG_KEYS[key] ?? key)
-            : (GENERATION_CONFIG_KEYS_REVERSE[key] ?? key)
-    }
-    return [parts, other]
-}
-
-function changedOverridePath(pre: Record<string, unknown>, post: Record<string, unknown>, path: string): boolean {
-    return generationConfigAliasPaths(path).some((alias) => {
-        const before = readPathValue(pre, alias)
-        const after = readPathValue(post, alias)
-        if (before.has !== after.has) return true
-        return before.has && JSON.stringify(before.value) !== JSON.stringify(after.value)
-    })
-}
-
-function exactPathChanged(pre: Record<string, unknown>, post: Record<string, unknown>, path: string): boolean {
-    const parts = path.split('.')
-    const before = readPathValue(pre, parts)
-    const after = readPathValue(post, parts)
-    if (before.has !== after.has) return true
-    return before.has && JSON.stringify(before.value) !== JSON.stringify(after.value)
-}
-
-function collectOverrideLeaves(
-    value: unknown,
-    path: string[],
-    leaves: { path: string[]; value: unknown }[],
-): void {
-    if (value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0) {
-        for (const [key, child] of Object.entries(value)) collectOverrideLeaves(child, [...path, key], leaves)
-        return
-    }
-    leaves.push({ path, value })
-}
-
-function setPathValue(target: Record<string, unknown>, path: string[], value: unknown): void {
+function applyPathOperation(target: Record<string, unknown>, path: string[], op: AdditionalBodyOperation, value?: unknown): void {
     let current = target
     for (let i = 0; i < path.length - 1; i++) {
-        const existing = object(current[path[i]])
+        const existing = Object.hasOwn(current, path[i]) ? object(current[path[i]]) : undefined
         if (existing) {
             current = existing
         } else {
+            if (op.kind === 'delete') return
             const child: Record<string, unknown> = {}
             setOwn(current, path[i], child)
             current = child
         }
     }
-    setOwn(current, path[path.length - 1], value)
-}
-
-/**
- * additionalParamsText is applied before request-body hooks, so its replay
- * must not overwrite a hook/plugin's newest value. Only keep override leaves
- * and deletes whose target path was unchanged between the pre-hook and
- * post-hook bodies. Nested siblings are preserved by the converter's deep
- * merge.
- */
-export function filterAdditionalBodyOverrides(
-    preBody: Record<string, unknown>,
-    postBody: Record<string, unknown>,
-    overrides: { body: Record<string, unknown>; deleted: string[] },
-): { body: Record<string, unknown>; deleted: string[] } {
-    const leaves: { path: string[]; value: unknown }[] = []
-    for (const key of ['generationConfig', 'generation_config', 'response_format']) {
-        if (!Object.prototype.hasOwnProperty.call(overrides.body, key)) continue
-        collectOverrideLeaves(overrides.body[key], [key], leaves)
-    }
-    const body: Record<string, unknown> = {}
-    for (const leaf of leaves) {
-        const path = leaf.path.join('.')
-        if (changedOverridePath(preBody, postBody, path)) continue
-        setPathValue(body, leaf.path, leaf.value)
-    }
-    const deleted = overrides.deleted.filter((path) => {
-        if (!path.startsWith('generationConfig.') && !path.startsWith('generation_config.')
-            && !path.startsWith('response_format.')) return true
-        const postHas = generationConfigAliasPaths(path).some((alias) => readPathValue(postBody, alias).has)
-        return !postHas || !changedOverridePath(preBody, postBody, path)
-    })
-    // Hook/plugin changes are the newest layer: re-assert them over both
-    // generation_config aliases so free-form overrides cannot clobber them.
-    for (const root of ['generationConfig', 'generation_config', 'response_format']) {
-        const postRoot = readPathValue(postBody, [root])
-        if (postRoot.has) {
-            const hookLeaves: { path: string[]; value: unknown }[] = []
-            collectOverrideLeaves(postRoot.value, [root], hookLeaves)
-            for (const leaf of hookLeaves) {
-                if (exactPathChanged(preBody, postBody, leaf.path.join('.'))) {
-                    setPathValue(body, leaf.path, leaf.value)
-                }
-            }
-        }
-        const preRoot = readPathValue(preBody, [root])
-        if (preRoot.has) {
-            const hookLeaves: { path: string[]; value: unknown }[] = []
-            collectOverrideLeaves(preRoot.value, [root], hookLeaves)
-            for (const leaf of hookLeaves) {
-                if (!readPathValue(postBody, leaf.path).has) deleted.push(leaf.path.join('.'))
-            }
-        }
-    }
-    return { body, deleted }
-}
-
-function deletePath(obj: Record<string, unknown> | undefined, parts: string[]): void {
-    if (!obj || parts.length === 0) return
-    if (parts.some((part) => part.length === 0 || ['__proto__', 'constructor', 'prototype'].includes(part))) return
-    let cur = obj
-    for (let i = 0; i < parts.length - 1; i++) {
-        const next = cur[parts[i]]
-        if (next === null || typeof next !== 'object' || Array.isArray(next)) return
-        cur = next as Record<string, unknown>
-    }
-    delete cur[parts[parts.length - 1]]
+    const key = path[path.length - 1]
+    if (op.kind === 'delete') delete current[key]
+    else setOwn(current, key, structuredClone(value))
 }
 
 function mergeConfigDeep(target: Record<string, unknown>, source: Record<string, unknown>): void {
@@ -326,36 +233,6 @@ function mergeConfigDeep(target: Record<string, unknown>, source: Record<string,
         } else {
             setOwn(target, key, value)
         }
-    }
-}
-
-function applyOverrideDeletion(config: Record<string, unknown>, path: string, responseFormat: Record<string, unknown> | undefined): void {
-    if (path.startsWith('generation_config.')) {
-        deletePath(config, path.slice('generation_config.'.length).split('.'))
-        return
-    }
-    if (path.startsWith('generationConfig.')) {
-        const parts = path.slice('generationConfig.'.length).split('.')
-        if (parts[0] === 'thinkingConfig' && parts.length >= 2) {
-            const mapped = parts[1] === 'includeThoughts' ? 'thinking_summaries'
-                : parts[1] === 'thinkingLevel' ? 'thinking_level'
-                    : parts[1] === 'thinkingBudget' ? 'thinking_budget' : undefined
-            if (mapped) {
-                delete config[mapped]
-                return
-            }
-        }
-        const mapped = nativeGenerationKey(parts[0])
-        if (parts.length === 1) {
-            delete config[mapped]
-            return
-        }
-        const holder = object(config[mapped])
-        if (holder) deletePath(holder, parts.slice(1))
-        return
-    }
-    if (path.startsWith('response_format.')) {
-        deletePath(responseFormat, path.slice('response_format.'.length).split('.'))
     }
 }
 
@@ -423,7 +300,7 @@ function mapGenerationConfig(
                 break
             default:
                 // Unknown settings are user-owned parameters: never drop them.
-                setOwn(result, GENERATION_CONFIG_KEYS[key] ?? key, setting)
+                setOwn(result, nativeGenerationKey(key), setting)
         }
     }
     // Native generation_config keys are already in the wire vocabulary and
@@ -457,12 +334,143 @@ function mapResponseFormat(value: unknown): Record<string, unknown> | undefined 
     return undefined
 }
 
+// Convert an OpenAPI schema fragment at the actual schema location without
+// mistaking an arbitrary property named "type" for a schema keyword.
+function openApiSchemaOverride(path: string[], value: unknown): unknown {
+    for (let i = 0; i < path.length; i++) {
+        const key = path[i]
+        if (key === 'properties' || key === '$defs') {
+            if (++i === path.length) {
+                const nodes = object(value)
+                return nodes ? Object.fromEntries(Object.entries(nodes).map(([name, node]) =>
+                    [name, object(node) ? openApiSchema(node as Record<string, unknown>) : node])) : value
+            }
+        } else if (key === 'type' && i === path.length - 1 && typeof value === 'string' && /^[A-Z]+$/.test(value)) {
+            return value.toLowerCase()
+        } else if (['anyOf', 'allOf', 'oneOf'].includes(key) && i === path.length - 1 && Array.isArray(value)) {
+            return value.map((node) => object(node) ? openApiSchema(node) : node)
+        } else if (key !== 'items' && key !== 'additionalProperties') {
+            return value
+        }
+    }
+    return object(value) ? openApiSchema(value as Record<string, unknown>) : value
+}
+
+function deferredParameters(
+    source: Record<string, unknown>, operations: readonly AdditionalBodyOperation[], model: string, omitSampling: boolean,
+): { config: Record<string, unknown>; responseFormat?: Record<string, unknown>; omitted: string[] } {
+    const omitted: string[] = []
+    let config = structuredClone(mapGenerationConfig(source.generationConfig, source.generation_config, model, omitSampling, omitted))
+    let responseFormat = mapResponseFormat(source.generationConfig)
+    if (source.response_format != null) {
+        const native = object(source.response_format)
+        check(native, 'response_format must be an object')
+        responseFormat = { ...responseFormat, ...native }
+    }
+    responseFormat = structuredClone(responseFormat)
+    const thinkingKeys: Record<string, string> = {
+        includeThoughts: 'thinking_summaries', thinkingLevel: 'thinking_level', thinkingBudget: 'thinking_budget',
+    }
+    const ensureJson = () => responseFormat ??= { type: 'text', mime_type: 'application/json' }
+    function apply(op: AdditionalBodyOperation): void {
+        const [root, key, ...tail] = op.path
+        if (!DEFERRED_PARAMETER_ROOTS.includes(root)) return
+        const value = op.kind === 'set' ? op.value : undefined
+        if (root === 'response_format') {
+            if (op.path.length === 1) {
+                if (value == null) responseFormat = undefined
+                else {
+                    const native = object(value)
+                    check(native, 'response_format must be an object')
+                    responseFormat = structuredClone(native)
+                }
+            } else if (responseFormat || op.kind === 'set') {
+                applyPathOperation(responseFormat ??= {}, [key, ...tail], op, value)
+            }
+            return
+        }
+        if (op.path.length === 1) {
+            if (value == null) {
+                config = {}
+                if (root === 'generationConfig') responseFormat = undefined
+                return
+            }
+            const record = object(value)
+            check(record, `${root} must be an object`)
+            for (const [name, child] of Object.entries(record)) apply({ kind: 'set', path: [root, name], value: child })
+            return
+        }
+        if (root === 'generation_config') {
+            applyPathOperation(config, [key, ...tail], op, value)
+            return
+        }
+        if (key === 'responseMimeType') {
+            if (op.kind === 'delete') {
+                if (responseFormat) delete responseFormat.mime_type
+            } else if (value === 'text/plain') {
+                responseFormat = undefined
+            } else {
+                check(value === 'application/json', 'unsupported generationConfig.responseMimeType')
+                const format = ensureJson()
+                format.type ??= 'text'
+                format.mime_type = value
+                if (!Object.hasOwn(format, 'schema')) format.schema = { type: 'object' }
+            }
+            return
+        }
+        if (key === 'responseJsonSchema' || key === 'responseSchema') {
+            if (op.kind === 'set' && (tail.length > 0 || value != null)) {
+                if (tail.length === 0) {
+                    const schema = object(value)
+                    check(schema && Object.keys(schema).length > 0, `generationConfig.${key} must be a nonempty JSON schema object`)
+                }
+                const schema = key === 'responseSchema' ? openApiSchemaOverride(tail, value) : value
+                applyPathOperation(ensureJson(), ['schema', ...tail], op, schema)
+            } else if (responseFormat) {
+                applyPathOperation(responseFormat, ['schema', ...tail], { kind: 'delete', path: op.path })
+            }
+            return
+        }
+        if (key === 'thinkingConfig') {
+            if (tail.length === 0) {
+                if (op.kind === 'delete') for (const name of Object.values(thinkingKeys)) delete config[name]
+                else {
+                    const mapped: Record<string, unknown> = {}
+                    mapThinkingConfig(value, mapped)
+                    mergeConfigDeep(config, structuredClone(mapped))
+                }
+            } else {
+                const [name, ...nested] = tail
+                const mapped = Object.hasOwn(thinkingKeys, name) ? thinkingKeys[name] : name
+                const setting = name === 'includeThoughts' && typeof value === 'boolean' ? (value ? 'auto' : 'none')
+                    : name === 'thinkingLevel' && typeof value === 'string' ? value.toLowerCase() : value
+                applyPathOperation(config, [mapped, ...nested], op, setting)
+            }
+            return
+        }
+        const nativeKey = nativeGenerationKey(key)
+        if (op.kind === 'set' && tail.length === 0) {
+            const mapped = mapGenerationConfig({ [key]: value }, undefined, model, omitSampling, omitted)
+            if (!Object.hasOwn(mapped, nativeKey)) {
+                // An explicit empty/omitted value clears an older alias too.
+                delete config[nativeKey]
+                return
+            }
+            applyPathOperation(config, [nativeKey], op, mapped[nativeKey])
+        } else {
+            applyPathOperation(config, [nativeKey, ...tail], op, value)
+        }
+    }
+    for (const operation of operations) apply(operation)
+    return { config, responseFormat, omitted }
+}
+
 /** Safe preview and submission shape: provider headers are constructed by the server. */
 export function toVertexDeferredRequest(
     prepared: GeminiPreparedRequest,
     options: {
         omitSampling?: boolean
-        additionalBodyOverrides?: { body: Record<string, unknown>; deleted: string[] }
+        parameters?: { baseBody: Record<string, unknown>; operations: readonly AdditionalBodyOperation[] }
     } = {},
 ) {
     const { modelId, headers, body } = prepared
@@ -555,42 +563,9 @@ export function toVertexDeferredRequest(
         rejectExtra(system, ['parts'], 'systemInstruction.')
         result.system_instruction = inputParts(system.parts, 'systemInstruction.parts').map((part) => (part as TextPart).text).join('')
     }
-    const omitted: string[] = []
-    const config = mapGenerationConfig(body.generationConfig, body.generation_config, modelId, options.omitSampling === true, omitted)
-    let responseFormat = mapResponseFormat(body.generationConfig)
-    if (body.response_format != null) {
-        const nativeFormat = object(body.response_format)
-        check(nativeFormat, 'response_format must be an object')
-        responseFormat = { ...(responseFormat ?? {}), ...nativeFormat }
-    }
-    const overrides = options.additionalBodyOverrides
-    if (overrides) {
-        for (const path of overrides.deleted) applyOverrideDeletion(config, path, responseFormat)
-        const overrideCamel = overrides.body.generationConfig
-        const overrideNative = overrides.body.generation_config
-        if (overrideCamel != null || overrideNative != null) {
-            const overrideConfig = mapGenerationConfig(
-                overrideCamel, overrideNative, modelId, options.omitSampling === true, omitted,
-            )
-            mergeConfigDeep(config, overrideConfig)
-        }
-        const overrideFormat = mapResponseFormat(overrideCamel)
-        const nativeOverrideFormat = overrides.body.response_format == null ? undefined : object(overrides.body.response_format)
-        if (overrides.body.response_format != null && !nativeOverrideFormat) check(false, 'response_format must be an object')
-        if (overrideFormat || nativeOverrideFormat) {
-            const merged = responseFormat ? { ...responseFormat } : {}
-            if (overrideFormat) mergeConfigDeep(merged, overrideFormat)
-            if (nativeOverrideFormat) mergeConfigDeep(merged, nativeOverrideFormat)
-            responseFormat = merged
-        }
-        const overrideConfig = overrideCamel == null ? undefined : object(overrideCamel)
-        if (overrideConfig && Object.hasOwn(overrideConfig, 'responseMimeType')
-            && overrideConfig.responseMimeType === 'text/plain'
-            && overrideConfig.responseSchema == null && overrideConfig.responseJsonSchema == null
-            && !nativeOverrideFormat) {
-            responseFormat = undefined
-        }
-    }
+    const { config, responseFormat, omitted } = deferredParameters(
+        options.parameters?.baseBody ?? body, options.parameters?.operations ?? [], modelId, options.omitSampling === true,
+    )
     if (Object.keys(config).length) result.generation_config = config
     if (responseFormat) result.response_format = responseFormat
     check(new TextEncoder().encode(JSON.stringify(result)).byteLength <= MAX_BODY_BYTES, 'request exceeds the 9.75 MiB limit')

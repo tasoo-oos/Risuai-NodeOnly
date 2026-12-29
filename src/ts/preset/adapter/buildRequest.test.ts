@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
 import {
-    additionalParamsBodyOverrides, buildPreparedRequest, buildPresetHeaders, pickCustomRequestHeaders,
+    additionalParamsBodyOperations, buildPreparedRequest, buildPresetHeaders, pickCustomRequestHeaders,
     redactHeaderValues, redactHeaderValuesFromText,
 } from './buildRequest'
 import { ModelPresetAdapterError } from './error'
@@ -1050,17 +1050,18 @@ describe('additionalParamsText safety and gateway header helpers', () => {
         })
     })
 
-    test('additionalParamsBodyOverrides keeps typed values and deleted paths for later source precedence', () => {
-        const overrides = additionalParamsBodyOverrides([
+    test('additionalParamsBodyOperations keeps typed sets and deletes in input order', () => {
+        const operations = additionalParamsBodyOperations([
             'generationConfig.maxOutputTokens=300',
-            'generationConfig.extra.flag=true',
-            'generationConfig.extra.gone={{none}}',
+            'generation_config.max_output_tokens={{none}}',
+            'generationConfig.extra=json::{"flag":true}',
             'header::X-My-Proxy-Option=test',
         ].join('\n'))
-        expect(overrides).toEqual({
-            body: { generationConfig: { maxOutputTokens: 300, extra: { flag: true } } },
-            deleted: ['generationConfig.extra.gone'],
-        })
+        expect(operations).toEqual([
+            { kind: 'set', path: ['generationConfig', 'maxOutputTokens'], value: 300 },
+            { kind: 'delete', path: ['generation_config', 'max_output_tokens'] },
+            { kind: 'set', path: ['generationConfig', 'extra'], value: { flag: true } },
+        ])
     })
 
     test('custom header helpers accept safe values and redact single-pass without growth', () => {

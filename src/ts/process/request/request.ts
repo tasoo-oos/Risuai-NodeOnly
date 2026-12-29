@@ -1,6 +1,6 @@
 import { Ollama } from 'ollama/dist/browser.mjs';
 import { language } from "../../../lang";
-import { alertConfirm, notifyInfo } from 'src/ts/alert';
+import { notifyInfo } from 'src/ts/alert';
 import { globalFetch, fetchNative } from "../../globalApi.svelte";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
@@ -52,7 +52,8 @@ import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision, presetAnthropicCacheTtl } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
 import { convertInterfaceToSchema, extractJSON } from '../templates/jsonSchema';
-import { additionalParamsBodyOverrides, pickCustomRequestHeaders, redactHeaderValues } from 'src/ts/preset/adapter/buildRequest';
+import { additionalParamsBodyOperations, buildUnauthenticatedRequest, pickCustomRequestHeaders, redactHeaderValues } from 'src/ts/preset/adapter/buildRequest';
+import { vertexBatchEndpointFromChatUrl } from 'src/ts/preset/adapter/vertexEndpoint';
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import {
@@ -78,12 +79,14 @@ import {
     isVertexBatchHeaderValue, isVertexGeminiBatchProvider, presetMaySelectVertexBatch, presetSelectsVertexDeferred, readVertexBatchOutputUri,
 } from 'src/ts/preset/registry/vertexBatchTier';
 import {
-    deferredInspectableBody, deferredToolDefinitions, deferredToolResultBody, filterAdditionalBodyOverrides,
+    deferredInspectableBody, deferredParameterEdits, deferredToolDefinitions, deferredToolResultBody,
     parseDeferredToolAction, toDeferredAdapterMessage, toVertexDeferredRequest,
     VERTEX_DEFERRED_TIMEOUT_MS, VERTEX_GEMINI_DEFERRED,
 } from './vertexGeminiDeferred';
 
-const VERTEX_CUSTOM_BASE_STORAGE_KEY = 'risu.vertexCustomBases.v1'
+// Old approvals were produced by the shared modal and may not identify the
+// destination the user saw. Require one fresh approval per base.
+const VERTEX_CUSTOM_BASE_STORAGE_KEY = 'risu.vertexCustomBases.v2'
 const OFFICIAL_VERTEX_HOST = /^(?:aiplatform|[a-z0-9-]+-aiplatform)\.googleapis\.com$/
 
 function canonicalVertexBase(base: string): string {
@@ -136,7 +139,11 @@ export async function confirmCustomVertexEndpoint(base: string): Promise<boolean
     const canonical = canonicalVertexBase(base)
     if (isOfficialVertexBase(canonical)) return true
     if (readConfirmedVertexBases().includes(canonical)) return true
-    if (!await alertConfirm(language.customVertexEndpointConfirm.replace('{url}', canonical))) return false
+    // A synchronous, dedicated prompt binds the answer to this dialog and URL.
+    // The app-wide alert store's untagged `yes` can satisfy other pending prompts.
+    try {
+        if (typeof window === 'undefined' || window.confirm(language.customVertexEndpointConfirm.replace('{url}', () => canonical)) !== true) return false
+    } catch { return false }
     rememberConfirmedVertexBase(canonical)
     return true
 }
@@ -1728,6 +1735,11 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 messages.push({ role: 'user', content: '[Continue the last response]' })
             }
             const prepared = prepareGoogleChatRequestForDeferred(preset, messages, serviceAccountJson)
+            const freeform = additionalParamsBodyOperations(preset.additionalParamsText)
+            const baseBody = freeform.length ? buildUnauthenticatedRequest({
+                preset: { ...preset, additionalParamsText: undefined }, serviceAccountJson,
+            }).body : prepared.body
+            const beforeCallerSchema = { ...prepared.body }
             const db = getDatabase()
             const callerSchema = arg.schema || (db.jsonSchemaEnabled ? db.jsonSchema : undefined)
             if (callerSchema) {
@@ -1745,14 +1757,14 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 prepared.body.generationConfig = { ...generation, responseJsonSchema: schema }
             }
             const definitions = tools?.length ? deferredToolDefinitions(tools) : undefined
-            const additionalBodyOverrides = additionalParamsBodyOverrides(preset.additionalParamsText)
-            const convert = (
-                value: GeminiPreparedRequest,
-                overrides = additionalBodyOverrides,
-            ) => {
+            const callerEdits = deferredParameterEdits(beforeCallerSchema, prepared.body)
+            const convert = (value: GeminiPreparedRequest) => {
                 const request = toVertexDeferredRequest(value, {
                     omitSampling: preset.deferredOmitUnsupportedSampling,
-                    additionalBodyOverrides: overrides,
+                    parameters: {
+                        baseBody: freeform.length ? baseBody : beforeCallerSchema,
+                        operations: [...freeform, ...callerEdits, ...deferredParameterEdits(prepared.body, value.body)],
+                    },
                 })
                 // Only explicitly authorized tools from the caller may reach
                 // the provider. Custom body or hook-provided tools were rejected
@@ -1776,9 +1788,7 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
             // Apply the same GenerateContent body hooks as the other Gemini
             // routes, once, then validate/convert the intercepted body.
             const intercepted = await interceptPresetBatchBody(prepared, preset, abortSignal)
-            const request = convert(intercepted, filterAdditionalBodyOverrides(
-                prepared.body, intercepted.body, additionalBodyOverrides,
-            ))
+            const request = convert(intercepted)
             const extractJson = request.body.response_format
                 ? (arg.extractJson ?? (db.jsonSchemaEnabled ? db.extractJson : undefined)) || undefined : undefined
             if (extractJson && (!extractJson.trim() || extractJson.length > 1024 || /[\x00-\x1f\x7f]/.test(extractJson))) {
@@ -1989,6 +1999,14 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                 messages, tools, abortSignal: abortSignal ?? undefined, fetchImpl: batchFetchImpl,
                 // The Gemini context cache is never used on the batch path.
             }
+            const declined = (): requestDataResponse => ({ type: 'fail', result: language.customVertexEndpointDeclined,
+                model: wireModel, modelLabel: preset.name, noRetry: true })
+            // Ask before exchanging a live service-account credential, not
+            // after prepareGoogleChatRequest has already minted its token.
+            const candidate = buildUnauthenticatedRequest({ preset, serviceAccountJson:
+                preset.profileSnapshot.auth.kind === 'google-service-account' ? credential?.apiKey : undefined })
+            const approvedBase = vertexBatchEndpointFromChatUrl(candidate.url).apiRoot
+            if (!await confirmCustomVertexEndpoint(approvedBase)) return declined()
             const prepared = await prepareGoogleChatRequest(preset, batchOptions, credential, false)
             if (isVertexBatchHeaderValue(prepared.headers)) {
                 const batchPrepared = await interceptPresetBatchBody(prepared, preset, abortSignal)
@@ -1999,15 +2017,8 @@ export async function requestModelPreset(arg:RequestDataArgumentExtended, preset
                     prepared.modelId,
                     readVertexBatchOutputUri(preset),
                 )
-                if (!await confirmCustomVertexEndpoint(target.endpoint.apiRoot)) {
-                    return {
-                        type: 'fail',
-                        result: language.customVertexEndpointDeclined,
-                        model: wireModel,
-                        modelLabel: preset.name,
-                        noRetry: true,
-                    }
-                }
+                if (canonicalVertexBase(target.endpoint.apiRoot) !== canonicalVertexBase(approvedBase)
+                    && !await confirmCustomVertexEndpoint(target.endpoint.apiRoot)) return declined()
                 const batchLogger = createBatchRequestLogger({
                     source: logSource,
                     genId,

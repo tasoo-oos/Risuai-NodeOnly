@@ -403,7 +403,7 @@ function applyAdditionalParamsText(
     body: Record<string, unknown> | undefined,
     headers: Record<string, string> | undefined,
     text: string,
-    onBody?: (op: 'set' | 'delete', key: string) => void,
+    onBody?: (op: AdditionalBodyOperation) => void,
 ): void {
     for (const raw of text.split('\n')) {
         const line = raw.trim()
@@ -420,52 +420,38 @@ function applyAdditionalParamsText(
             else setHeader(headers, key.slice(8), value)
             continue
         }
-        if (!body) continue
+        if (!body && !onBody) continue
+        const path = safeParamPath(key)
+        if (!path) continue
         if (value === '{{none}}') {
-            deleteNested(body, key)
-            onBody?.('delete', key)
+            if (body) deleteNested(body, key)
+            onBody?.({ kind: 'delete', path })
             continue
         }
+        let typed: unknown
         if (value.startsWith('json::')) {
-            try {
-                setNested(body, key, JSON.parse(value.slice(6)))
-                onBody?.('set', key)
-            } catch {}
-            continue
-        }
-        if ((value.startsWith('"') && value.endsWith('"')) ||
+            try { typed = JSON.parse(value.slice(6)) } catch { continue }
+        } else if ((value.startsWith('"') && value.endsWith('"')) ||
             (value.startsWith("'") && value.endsWith("'"))) {
-            setNested(body, key, value.slice(1, -1))
-            onBody?.('set', key)
-            continue
+            typed = value.slice(1, -1)
+        } else if (value === 'true' || value === 'false') {
+            typed = value === 'true'
+        } else if (value === 'null') {
+            typed = null
+        } else {
+            const num = Number(value)
+            typed = Number.isNaN(num) ? value : num
         }
-        if (value === 'true' || value === 'false') {
-            setNested(body, key, value === 'true')
-            onBody?.('set', key)
-            continue
-        }
-        if (value === 'null') {
-            setNested(body, key, null)
-            onBody?.('set', key)
-            continue
-        }
-        const num = Number(value)
-        setNested(body, key, Number.isNaN(num) ? value : num)
-        onBody?.('set', key)
+        if (body) setNested(body, key, typed)
+        onBody?.({ kind: 'set', path, value: typed })
     }
 }
 
-/** Typed body-only view of additionalParamsText (plus paths it deleted). */
-export function additionalParamsBodyOverrides(text: string | undefined): {
-    body: Record<string, unknown>
-    deleted: string[]
-} {
-    const body: Record<string, unknown> = {}
-    const deleted: string[] = []
-    if (typeof text === 'string' && text.trim().length > 0) {
-        applyAdditionalParamsText(body, undefined, text, (op, key) => {
-            if (op === 'delete') deleted.push(key)
-        })
-    }
-    return { body, deleted }
+export type AdditionalBodyOperation = { kind: 'set'; path: string[]; value: unknown } | { kind: 'delete'; path: string[] }
+
+/** Keep source order so adapters can replay operations after normalizing aliases. */
+export function additionalParamsBodyOperations(text: string | undefined): AdditionalBodyOperation[] {
+    const operations: AdditionalBodyOperation[] = []
+    if (typeof text === 'string') applyAdditionalParamsText(undefined, undefined, text, (op) => operations.push(op))
+    return operations
 }

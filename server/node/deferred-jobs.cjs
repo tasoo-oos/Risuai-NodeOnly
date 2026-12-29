@@ -495,25 +495,61 @@ function toolAction(calls, tool, interactionId) {
     return { body, action: digest(steps.map((step) => [step.id, step.name]).sort()) };
 }
 
-function journalPayload(payload, steps) {
+function gatewayRedactor(values) {
+    const secrets = [...new Set(values.flatMap((value) => {
+        if (!value) return [];
+        const trimmed = value.trim();
+        return [value, trimmed, JSON.stringify(value).slice(1, -1), JSON.stringify(trimmed).slice(1, -1)].filter(Boolean);
+    }))].sort((a, b) => b.length - a.length);
+    const pattern = new RegExp([
+        // Also drop an echoed Bearer credential from an earlier process/token
+        // refresh, even when its exact value is no longer in memory.
+        '\\bBearer[ \\t]+[A-Za-z0-9._~+/-]{20,}=*', '\\bya29\\.[A-Za-z0-9._~-]+',
+        ...secrets.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    ].join('|'), 'g');
+    return (text) => text.replace(pattern, '[REDACTED]');
+}
+
+// Keep documented status/model/timestamps/usage and this turn's generated
+// output. Never accept arbitrary nested metadata, echoed input, request headers,
+// or opaque signatures/tokens into the on-disk response journal.
+function journalPayload(payload, steps, redact) {
+    const outputParts = (parts) => Array.isArray(parts) ? parts.flatMap((part) => {
+        if (!isRecord(part)) return [];
+        if (part.type === 'text' && typeof part.text === 'string') return [{ type: 'text', text: redact(part.text) }];
+        if (!INLINE_MEDIA.has(part.type) || !INLINE_MEDIA.get(part.type).includes(part.mime_type)) return [];
+        const result = { type: part.type, mime_type: part.mime_type };
+        if (typeof part.data === 'string') result.data = redact(part.data);
+        if (typeof part.uri === 'string') result.uri = redact(part.uri);
+        return [result];
+    }) : [];
     const output = [];
     let hasAnswer = false;
     for (const step of steps) {
         if (step?.type === 'model_output') {
             if (textParts(step.content).some((part) => part.text.trim())) hasAnswer = true;
-            output.push(step);
+            output.push({ type: 'model_output', content: outputParts(step.content) });
         } else if (step?.type === 'thought') {
-            output.push(step);
+            output.push({ type: 'thought', summary: outputParts(step.summary) });
         }
     }
     if (!hasAnswer) return undefined;
 
-    // Preserve every top-level provider field (model/id/status/usage/created,
-    // updated, unknown metadata, ...), replacing steps with this turn's output
-    // steps only. The provider GET can echo the full conversation in `input`;
-    // never persist that replay because it contains prior media/tool history.
-    const result = { ...payload, steps: output };
-    delete result.input;
+    const result = { status: payload.status, steps: output };
+    for (const key of ['id', 'model', 'object', 'created', 'updated']) {
+        if (typeof payload[key] === 'string') result[key] = redact(payload[key]);
+    }
+    for (const key of ['created', 'updated']) {
+        if (Number.isSafeInteger(payload[key]) && payload[key] >= 0) result[key] = payload[key];
+    }
+    if (isRecord(payload.usage)) {
+        result.usage = {};
+        for (const key of ['total_input_tokens', 'total_output_tokens', 'total_tokens', 'total_cached_tokens', 'total_thought_tokens',
+            'total_tool_use_tokens']) {
+            const count = payload.usage[key];
+            if (Number.isSafeInteger(count) && count >= 0) result.usage[key] = count;
+        }
+    }
     return JSON.stringify(result);
 }
 
@@ -551,6 +587,9 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
     // Caller headers for the configured gateway only (validated by the job
     // layer). Never forwarded to the OAuth token exchange.
     const customHeaders = isRecord(headers) ? headers : {};
+    const headerSecrets = Object.values(customHeaders);
+    const recentTokens = [];
+    let redact = gatewayRedactor(headerSecrets);
 
     async function call(url, method, signal, body, cancel = false) {
         let token;
@@ -564,6 +603,13 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
             throw new BatchRequestError(`Gemini Deferred OAuth request failed${status ? ` (HTTP ${status})` : ''}${hint}`, {
                 status, transient: error?.transient,
             });
+        }
+        // Keep a bounded in-memory history across refreshes; a gateway may
+        // echo a previous request rather than the final poll's Authorization.
+        if (!recentTokens.includes(token)) {
+            recentTokens.push(token);
+            if (recentTokens.length > 64) recentTokens.shift();
+            redact = gatewayRedactor([...headerSecrets, ...recentTokens.flatMap((value) => [value, `Bearer ${value}`])]);
         }
         let result;
         const startedAt = now();
@@ -583,7 +629,9 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
         }
         const { response, text } = result;
         const { status } = response;
-        const log = { url: tool ? jobsUrl : url, method, status, startedAt, durationMs: Math.max(0, now() - startedAt) };
+        // The provider controls the id portion of the URL.
+        const logUrl = tool ? jobsUrl : jobsUrl + redact(url.slice(jobsUrl.length));
+        const log = { url: logUrl, method, status, startedAt, durationMs: Math.max(0, now() - startedAt) };
         const retryAfter = retryAfterMs(response.headers.get('retry-after'), now);
         if (response.redirected || (status >= 300 && status < 400)) {
             throw new BatchRequestError(`Gemini Deferred HTTP ${status}: redirect rejected`, { status, log });
@@ -622,7 +670,9 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
             const payloadBody = body;
             body = undefined;
             const { payload, log } = await call(jobsUrl, 'POST', signal, payloadBody);
-            if (!validInteractionId(payload.id) || payload.id === previousInteractionId) {
+            if (!validInteractionId(payload.id) || payload.id === previousInteractionId
+                || recentTokens.some((token) => payload.id.includes(token))
+                || headerSecrets.some((value) => payload.id === value.trim())) {
                 throw new BatchRequestError('No valid interaction id returned from Gemini Deferred', { log });
             }
             return { ref: { interactionId: payload.id }, log };
@@ -645,7 +695,7 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
                     if (functionCalls(steps, answered).length) {
                         return { kind: 'failed', message: 'Gemini Deferred returned an unexpected tool action', log };
                     }
-                    const body = journalPayload(payload, steps);
+                    const body = journalPayload(payload, steps, redact);
                     return body === undefined
                         ? { kind: 'failed', message: 'Gemini Deferred response contained no answer text', log }
                         : { kind: 'succeeded', payload: { body, log }, log };

@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'vitest'
 import {
-    deferredInspectableBody, deferredToolDefinitions, filterAdditionalBodyOverrides, parseDeferredToolAction,
+    deferredInspectableBody, deferredParameterEdits, deferredToolDefinitions, parseDeferredToolAction,
     parseVertexDeferredResponse, toVertexDeferredRequest,
 } from './vertexGeminiDeferred'
 import type { GeminiPreparedRequest } from 'src/ts/preset/adapter/googleGemini'
+import { additionalParamsBodyOperations } from 'src/ts/preset/adapter/buildRequest'
 
 const prepared = (
     body: Record<string, unknown> = {},
@@ -125,7 +126,7 @@ describe('Gemini Deferred wire format', () => {
         }), schemas, new Set())).toThrow('invalid or repeated tool action steps[0].id')
     })
 
-    test('filters replayed additionalParams overrides against a later body-hook change', () => {
+    test('applies body-hook edits after ordered freeform overrides without dropping siblings', () => {
         const pre = {
             generationConfig: { maxOutputTokens: 300, extra: { flag: true } },
             generation_config: { max_output_tokens: 100, extra: { base: 'keep' } },
@@ -134,14 +135,46 @@ describe('Gemini Deferred wire format', () => {
             generationConfig: { maxOutputTokens: 500, extra: { flag: true, plugin: 'keep' } },
             generation_config: { max_output_tokens: 100, extra: { base: 'keep' } },
         }
-        const filtered = filterAdditionalBodyOverrides(pre, post, {
-            body: { generationConfig: { maxOutputTokens: 300, extra: { flag: true } } },
-            deleted: [],
+        const input = prepared(post)
+        const converted = toVertexDeferredRequest(input, { parameters: {
+            baseBody: { generation_config: pre.generation_config },
+            operations: [
+                ...additionalParamsBodyOperations('generationConfig.maxOutputTokens=300\ngenerationConfig.extra.flag=true'),
+                ...deferredParameterEdits(pre, post),
+            ],
+        } })
+        expect(converted.body.generation_config).toEqual({
+            max_output_tokens: 500, extra: { flag: true, base: 'keep', plugin: 'keep' },
         })
-        expect(filtered).toEqual({
-            body: { generationConfig: { maxOutputTokens: 500, extra: { flag: true, plugin: 'keep' } } },
-            deleted: [],
-        })
+    })
+
+    test('walks only own paths and preserves literal schema keys from freeform JSON and hooks', () => {
+        const marker = 'deferredSchemaAudit'
+        const properties = JSON.parse(`{"__proto__":{"${marker}":true},"constructor":{"type":"string"},"prototype":{"type":"number"}}`)
+        const schema = { type: 'object', properties }
+        const pre = { response_format: { schema: { type: 'object', properties: {} } } }
+        const post = { response_format: { schema } }
+        const baseBody = { response_format: { type: 'text', mime_type: 'application/json', ...pre.response_format } }
+        const options = (operations: ReturnType<typeof deferredParameterEdits>) => ({ parameters: { baseBody, operations } })
+        const fromText = toVertexDeferredRequest(prepared(), options(additionalParamsBodyOperations(
+            `generationConfig.responseJsonSchema=json::${JSON.stringify(schema)}`,
+        )))
+        // A hook can edit a literal object's child even when an earlier alias
+        // deletion left its parent absent in the normalized wire config.
+        const hookBefore = { response_format: { schema: { type: 'object', properties: {
+            ['__proto__']: {},
+        } } } }
+        const fromHook = toVertexDeferredRequest(prepared(), options(deferredParameterEdits(hookBefore, post)))
+        for (const result of [fromText, fromHook]) {
+            expect(JSON.stringify(result.body.response_format)).toContain(JSON.stringify(properties))
+            expect(Object.hasOwn(Object.prototype, marker)).toBe(false)
+        }
+        const deleted = toVertexDeferredRequest(prepared(), { parameters: {
+            baseBody: { response_format: { ...baseBody.response_format, schema } },
+            operations: deferredParameterEdits(post, pre),
+        } })
+        expect(deleted.body.response_format).toMatchObject({ schema: { properties: {} } })
+        expect(JSON.stringify(deleted.body.response_format)).not.toContain(marker)
     })
 
     test('converts inline media; failures and inspectable bodies never expose raw data', () => {
@@ -191,16 +224,22 @@ describe('Gemini Deferred wire format', () => {
             custom_wrapper: true,
             schema: { type: 'object', properties: { constructor: { type: 'string' }, prototype: { type: 'string' } } },
         })
-        const overridden = toVertexDeferredRequest(prepared({
+        const layered = prepared({
             generation_config: { max_output_tokens: 200 },
             generationConfig: { maxOutputTokens: 300 },
-        }), { additionalBodyOverrides: { body: { generationConfig: { maxOutputTokens: 400 } }, deleted: [] } })
+            response_format: { type: 'text', mime_type: 'application/json', schema: { type: 'array' } },
+        })
+        const set = 'generationConfig.maxOutputTokens=400\ngenerationConfig.responseJsonSchema=json::{"type":"object"}'
+        const remove = 'generation_config.max_output_tokens={{none}}\nresponse_format.schema={{none}}'
+        const run = (text: string) => toVertexDeferredRequest(layered, { parameters: {
+            baseBody: layered.body, operations: additionalParamsBodyOperations(text),
+        } })
+        const overridden = run(`${remove}\n${set}`)
         expect(overridden.body.generation_config).toEqual({ max_output_tokens: 400 })
-        const deleted = toVertexDeferredRequest(prepared({
-            generation_config: { max_output_tokens: 200 },
-            generationConfig: { maxOutputTokens: 300 },
-        }), { additionalBodyOverrides: { body: {}, deleted: ['generationConfig.maxOutputTokens'] } })
+        expect(overridden.body.response_format).toMatchObject({ schema: { type: 'object' } })
+        const deleted = run(`${set}\n${remove}`)
         expect(deleted.body).not.toHaveProperty('generation_config')
+        expect(deleted.body.response_format).toEqual({ type: 'text', mime_type: 'application/json' })
     })
 
     test.each(['', 'gemini-2.5-flash', 'publishers/google/models/gemini-4-argon'])('rejects missing or unsupported effective model ID %j', (modelId) => {
