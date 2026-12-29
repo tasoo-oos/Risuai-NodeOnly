@@ -85,6 +85,45 @@ afterEach(() => {
 })
 
 describe('ServerBatchJob', () => {
+    test('the default browser fetch can poll, read, claim and cancel Deferred jobs without a reload', async () => {
+        const provider = 'vertex-gemini-deferred'
+        const { fetchImpl, calls } = fakeFetch(({ url }) => {
+            if (url === '/api/model-jobs/job-1') return json(jobRecord({
+                adapterKind: provider, batchProvider: provider, status: 'done', batchState: 'done',
+            }))
+            if (url.endsWith('/stream')) return json({
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Reply' }] }],
+            })
+            if (url.endsWith('/claim')) return json({ success: true, claimed: true })
+            if (url.endsWith('/cancel')) return json({ success: true, cancelling: true })
+            throw new Error(`unexpected ${url}`)
+        })
+        // Arrow mocks don't enforce Window.fetch's receiver check. A method
+        // call on the job itself fails before the browser sends any request.
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = function (this: unknown, input, init) {
+            if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation')
+            return fetchImpl(input, init)
+        }
+        try {
+            const options = {
+                provider, adapterKind: provider,
+                sleep: async () => { throw new Error('a finished job should not need a retry') },
+            }
+            const job = new ServerBatchJob('job-1', provider, options)
+            expect(await job.wait()).toEqual({ type: 'success', result: 'Reply', finishReason: 'completed' })
+            await new ServerBatchJob('job-2', provider, options).cancel()
+            expect(calls.map(({ url, init }) => `${init.method ?? 'GET'} ${url}`)).toEqual([
+                'GET /api/model-jobs/job-1',
+                'GET /api/model-jobs/job-1/stream',
+                'POST /api/model-jobs/job-1/claim',
+                'POST /api/model-jobs/job-2/cancel',
+            ])
+        } finally {
+            globalThis.fetch = originalFetch
+        }
+    })
+
     test('polls the server job, reads the stored result and logs the outcome', async () => {
         const logs: any[] = []
         let polls = 0
