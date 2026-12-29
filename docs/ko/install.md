@@ -158,6 +158,17 @@ docker compose pull && docker compose up -d
 
 공개 이용 통계를 표시하거나 조회하지 않으려면 서버 환경 변수에 `RISU_PUBLIC_STATS_CHECK=false`를 설정하고 재시작하세요. 업데이트 확인은 `RISU_UPDATE_CHECK`로 따로 설정합니다.
 
+### 리퀘스트 로그 보관 용량 (선택)
+
+서버 환경 변수 `POCKETRISU_REQUEST_LOG_MAX_MIB`에 보관 용량을 MiB 단위의 양의 정수로 지정하세요. 미설정 또는 잘못된 값은 기본값 256 MiB를 사용합니다. 예를 들어 Docker Compose에서는 `services.risuai` 아래에 다음 설정을 추가하고 `docker compose up -d`로 적용합니다.
+
+```yaml
+environment:
+  POCKETRISU_REQUEST_LOG_MAX_MIB: "2048"  # 2 GiB
+```
+
+요청 헤더와 요청·응답 본문의 합계 기준이며 SQLite 파일 크기의 상한은 아닙니다. 한도를 낮추거나 설정을 제거하면 다음 시작 시 오래된 로그가 삭제될 수 있습니다. 사용량 통계는 유지됩니다.
+
 
 ---
 
