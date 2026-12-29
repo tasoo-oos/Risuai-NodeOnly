@@ -594,7 +594,7 @@ function httpFailure(prefix, status) {
     return `${prefix} HTTP ${status}${hint ? `: ${hint}` : ''}`;
 }
 
-function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate, initialPollMs = 5000 }) {
+function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate, initialPollMs = 3000 }) {
     let nextPollMs = initialPollMs;
     const answered = tool && new Set(tool.answered);
     // Caller headers for the configured gateway only (validated by the job
@@ -675,7 +675,7 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
 
         pollDelayMs(retryAfter = 0) {
             const delay = Math.max(nextPollMs, retryAfter);
-            nextPollMs = Math.min(30_000, nextPollMs * 2);
+            nextPollMs = Math.min(5_000, nextPollMs * 2);
             return delay;
         },
 

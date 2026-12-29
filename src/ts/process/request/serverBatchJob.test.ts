@@ -257,6 +257,7 @@ describe('ServerBatchJob', () => {
     })
 
     test('polls at a constant interval (no exponential backoff)', async () => {
+        expect(SERVER_BATCH_POLL_MS).toBe(3_000)
         const sleeps: number[] = []
         let polls = 0
         const { fetchImpl } = fakeFetch(({ url }) => {
@@ -273,6 +274,62 @@ describe('ServerBatchJob', () => {
         })
         expect((await job.waitForResponse()).type).toBe('canceled')
         expect(sleeps).toEqual([SERVER_BATCH_POLL_MS, SERVER_BATCH_POLL_MS, SERVER_BATCH_POLL_MS])
+    })
+
+    test('a hung status request times out as transient and the poll continues to the result', async () => {
+        let polls = 0
+        const { fetchImpl, calls } = fakeFetch(({ url }) => {
+            if (url === '/api/model-jobs/job-1') {
+                polls += 1
+                if (polls === 1) return new Promise<Response>(() => {})
+                if (polls === 2) return json(jobRecord({ status: 'running' }))
+                return json(jobRecord({ status: 'done', batchState: 'done' }))
+            }
+            if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(ANTHROPIC_MESSAGE))
+            if (url === '/api/model-jobs/job-1/claim') return json({ success: true })
+            throw new Error(`unexpected ${url}`)
+        })
+        const job = makeJob(fetchImpl, { pollMs: 1, statusTimeoutMs: 10 })
+        const result = await job.waitForResponse()
+        expect(result.type).toBe('success')
+        expect(polls).toBeGreaterThanOrEqual(3)
+        const statusCalls = calls.filter((call) => call.url === '/api/model-jobs/job-1')
+        expect(statusCalls.every((call) => call.init.cache === 'no-store')).toBe(true)
+        const resultCall = calls.find((call) => call.url === '/api/model-jobs/job-1/stream')
+        expect(resultCall?.init.cache).toBe('no-store')
+    })
+
+    test('a hung result download times out and is retried as transient', async () => {
+        let results = 0
+        const { fetchImpl } = fakeFetch(({ url }) => {
+            if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+            if (url === '/api/model-jobs/job-1/stream') {
+                results += 1
+                if (results === 1) return new Promise<Response>(() => {})
+                return new Response(JSON.stringify(ANTHROPIC_MESSAGE))
+            }
+            if (url === '/api/model-jobs/job-1/claim') return json({ success: true })
+            throw new Error(`unexpected ${url}`)
+        })
+        const job = makeJob(fetchImpl, { pollMs: 1, resultTimeoutMs: 10 })
+        expect((await job.waitForResponse()).type).toBe('success')
+        expect(results).toBe(2)
+    })
+
+    test('a hung cancel request times out and remains retryable', async () => {
+        let cancels = 0
+        const { fetchImpl } = fakeFetch(({ url }) => {
+            if (url === '/api/model-jobs/job-1/cancel') {
+                cancels += 1
+                return new Promise<Response>(() => {})
+            }
+            throw new Error(`unexpected ${url}`)
+        })
+        const job = makeJob(fetchImpl, { cancelTimeoutMs: 10 })
+        await job.cancel()
+        expect(cancels).toBe(1)
+        await job.cancel()
+        expect(cancels).toBe(2)
     })
 
     test('waitForResponse is memoized: concurrent callers share one poll loop', async () => {
@@ -861,6 +918,25 @@ describe('ServerBatchJob', () => {
             expect(result.response.toolCalls).toEqual(toolCalls)
             expect(logs).toHaveLength(1)
             expect(logs[0]).toMatchObject({ success: true, responseBody: '[tool actions omitted]' })
+        })
+
+        test('a hung claim times out and fails closed without returning tool calls', async () => {
+            const { fetchImpl, calls } = fakeFetch(({ url }) => {
+                if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(actionJournal))
+                if (url === '/api/model-jobs/job-1/claim') return new Promise<Response>(() => {})
+                throw new Error(`unexpected ${url}`)
+            })
+            const job = new ServerBatchJob('job-1', 'vertex-gemini-deferred', {
+                provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', fetchImpl,
+                sleep: async () => {}, pollMs: 1, claimTimeoutMs: 10,
+                parseToolAction: () => ({ text: '', toolCalls, providerEcho: 'interaction-1', raw: null }),
+            })
+            expect(await job.waitForResponse()).toEqual({
+                type: 'fail', result: 'Gemini Deferred tool action claim failed',
+            })
+            expect(job.getStatus().state).toBe('failed')
+            expect(calls.filter((call) => call.url.endsWith('/claim'))).toHaveLength(1)
         })
     })
 })

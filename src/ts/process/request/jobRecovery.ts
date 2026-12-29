@@ -105,14 +105,14 @@ export interface ModelJobRecord {
 // cadence so their terminal hand-off agrees with the live batch observer.
 export const JOB_POLL_INITIAL_MS = 3000
 export const JOB_POLL_MAX_MS = 15000
-export const JOB_POLL_INTERVAL_MS = 5000
+export const JOB_POLL_INTERVAL_MS = 3000
 // Relay jobs: the deadline outlives the server's max upstream timeout (1h) so
 // we never abandon a job the server still considers live. Batch jobs use the
 // server-recorded provider deadline instead (they can run for days).
 export const JOB_POLL_DEADLINE_MS = 65 * 60 * 1000
 const BATCH_POLL_GRACE_MS = 5 * 60 * 1000
 // How long a reattached poller leaves a finished, unclaimed batch to a live
-// observer in another tab (which polls every 5 s and claims on read) before
+// observer in another tab (which polls every 3 s and claims on read) before
 // slotting the answer in itself.
 export const BATCH_TERMINAL_HANDOFF_MS = 15_000
 
@@ -518,7 +518,9 @@ async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & Decod
     // Defense in depth: a tool action journal is not a chat answer. Never
     // decode (or later claim/slot) it even if a caller forgot the entry guard.
     if (job.requiresAction === true) return { ok: false, error: 'Gemini Deferred tool action was not recovered' }
-    const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, { headers: await authHeader() })
+    const res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}/stream`, {
+        headers: await authHeader(), cache: 'no-store',
+    })
     if (!res.ok || !res.body) {
         throw new Error(`model job journal unavailable (HTTP ${res.status})`)
     }
@@ -1131,7 +1133,9 @@ async function pollRunningJob(
         }
         let res: Response
         try {
-            res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}`, { headers: await authHeader() })
+            res = await fetch(`/api/model-jobs/${encodeURIComponent(job.id)}`, {
+                headers: await authHeader(), cache: 'no-store',
+            })
         } catch {
             continue // transient network failure — keep polling
         }
@@ -1221,7 +1225,7 @@ async function pollRunningJob(
 // --- discovery entry point --------------------------------------------------
 
 async function listJobs(filter: 'unclaimed' | 'active'): Promise<ModelJobRecord[]> {
-    const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader() })
+    const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader(), cache: 'no-store' })
     if (!res.ok) return [] // older server without the job API — recovery is a no-op
     const parsed = await res.json()
     // Auxiliary jobs are not chat messages. requires_action tool journals are

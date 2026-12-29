@@ -1263,7 +1263,7 @@ function createModelJobs(opts = {}) {
                 pollTransientSince = null;
                 if (poll.log) {
                     // Kept in memory only: the finalize step persists it. A
-                    // multi-day batch must not rewrite the row every 10 s.
+                    // multi-day batch must not rewrite the row every poll tick.
                     meta.log = { ...(meta.log ?? {}), last: poll.log };
                 }
 
@@ -1746,7 +1746,7 @@ function createModelJobs(opts = {}) {
         res.set('content-type', row.content_type || 'application/octet-stream');
         // no-transform keeps the compression middleware (and any proxy) from
         // buffering/recoding the stream — journal bytes must pass unchanged.
-        res.set('cache-control', 'no-cache, no-transform');
+        res.set('cache-control', 'no-store, no-transform');
         res.set('x-accel-buffering', 'no');
         res.set('x-model-job-id', row.id);
         res.set('x-model-job-status', row.status);
@@ -1812,6 +1812,14 @@ function createModelJobs(opts = {}) {
                 else if (!res.destroyed) res.destroy(err);
             });
         };
+
+        // Status/result/list responses must never be served stale by a
+        // browser or intermediary cache: a cached "running" row is what makes
+        // a completed batch appear to need a refresh.
+        app.use('/api/model-jobs', (req, res, next) => {
+            res.set('cache-control', 'no-store');
+            next();
+        });
 
         app.post('/api/model-jobs', wrap(async (req, res) => {
             if (!await auth(req, res)) return;

@@ -27,7 +27,14 @@ import {
 // stays in 'cancel-requested' until the provider confirms — never an 8-second
 // force-release.
 
-export const SERVER_BATCH_POLL_MS = 5_000
+export const SERVER_BATCH_POLL_MS = 3_000
+// Bounded per-request reads: a hung status/claim/cancel call must release the
+// wait promise; a large result download gets a longer budget. Injectable for
+// fast tests.
+export const SERVER_BATCH_STATUS_TIMEOUT_MS = 15_000
+export const SERVER_BATCH_RESULT_TIMEOUT_MS = 120_000
+export const SERVER_BATCH_CLAIM_TIMEOUT_MS = 15_000
+export const SERVER_BATCH_CANCEL_TIMEOUT_MS = 15_000
 // If the local server cannot be reached for this long, release the send
 // (silently for a cancellation) instead of holding the chat busy forever. The
 // durable job keeps running server-side and recovery collects the answer.
@@ -91,6 +98,10 @@ export interface ServerBatchJobOptions {
     createdAt?: number
     /** Constant poll cadence while waiting; injectable for tests. */
     pollMs?: number
+    statusTimeoutMs?: number
+    resultTimeoutMs?: number
+    claimTimeoutMs?: number
+    cancelTimeoutMs?: number
     sleep?: (ms: number) => Promise<void>
     fetchImpl?: typeof fetch
     onRequestLog?: (entry: BatchRequestLog) => void
@@ -189,6 +200,10 @@ export class ServerBatchJob implements ProviderBatchJob {
     private readonly label: 'Batch' | 'Deferred'
     private resultPromise?: Promise<ProviderBatchMessageResult>
     private readonly pollMs: number
+    private readonly statusTimeoutMs: number
+    private readonly resultTimeoutMs: number
+    private readonly claimTimeoutMs: number
+    private readonly cancelTimeoutMs: number
     private readonly sleep: (ms: number) => Promise<void>
     private readonly fetchImpl: typeof fetch
     private readonly onRequestLog?: (entry: BatchRequestLog) => void
@@ -211,6 +226,10 @@ export class ServerBatchJob implements ProviderBatchJob {
         this.status = { state: 'submitted', message: `${this.label} submitted` }
         this.createdAt = options.createdAt ?? Date.now()
         this.pollMs = options.pollMs ?? SERVER_BATCH_POLL_MS
+        this.statusTimeoutMs = options.statusTimeoutMs ?? SERVER_BATCH_STATUS_TIMEOUT_MS
+        this.resultTimeoutMs = options.resultTimeoutMs ?? SERVER_BATCH_RESULT_TIMEOUT_MS
+        this.claimTimeoutMs = options.claimTimeoutMs ?? SERVER_BATCH_CLAIM_TIMEOUT_MS
+        this.cancelTimeoutMs = options.cancelTimeoutMs ?? SERVER_BATCH_CANCEL_TIMEOUT_MS
         this.sleep = options.sleep ?? sleepDefault
         this.fetchImpl = options.fetchImpl ?? fetch
         this.onRequestLog = options.onRequestLog
@@ -245,14 +264,41 @@ export class ServerBatchJob implements ProviderBatchJob {
         if (this.cancelSent) return
         this.cancelSent = true
         try {
-            const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/cancel`, {
-                method: 'POST',
-                headers: await authHeader(),
+            const res = await this.withRequestTimeout('cancel', this.cancelTimeoutMs, async (signal) => {
+                return this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/cancel`, {
+                    method: 'POST',
+                    headers: await authHeader(),
+                    signal,
+                })
             })
             if (!res.ok) this.cancelSent = false
         } catch {
             // Retried on the next poll tick while the job is still running.
             this.cancelSent = false
+        }
+    }
+
+    private async withRequestTimeout<T>(
+        label: string,
+        timeoutMs: number,
+        run: (signal: AbortSignal) => Promise<T>,
+    ): Promise<T> {
+        const controller = new AbortController()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+                controller.abort()
+                reject(new Error(`${this.label} ${label} request timed out`))
+            }, timeoutMs)
+        })
+        const operation = run(controller.signal)
+        // The race observes an early rejection; also mark it handled so a
+        // late rejection after the timeout cannot become unhandled.
+        operation.catch(() => {})
+        try {
+            return await Promise.race([operation, timeout])
+        } finally {
+            if (timer !== undefined) clearTimeout(timer)
         }
     }
 
@@ -471,49 +517,57 @@ export class ServerBatchJob implements ProviderBatchJob {
     }
 
     private async fetchJob(): Promise<ServerBatchJobRecord> {
-        const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}`, {
-            headers: await authHeader(),
+        return this.withRequestTimeout('status', this.statusTimeoutMs, async (signal) => {
+            const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}`, {
+                headers: await authHeader(),
+                cache: 'no-store',
+                signal,
+            })
+            if (res.status === 404) throw new ServerBatchReadError(`${this.label} job not found`, true)
+            if (!res.ok) {
+                throw new ServerBatchReadError(
+                    `${this.label.toLowerCase()} status HTTP ${res.status}`,
+                    res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429,
+                )
+            }
+            // A proxy/login page can answer 200 with something that is not a job
+            // row (`null`, `{"error":...}`, HTML): retry it like any status blip
+            // instead of crashing on it or failing a running batch.
+            let payload: unknown
+            try {
+                payload = await res.json()
+            } catch (error) {
+                throw new ServerBatchReadError(`Invalid ${this.label.toLowerCase()} status response: ${errorText(error)}`, false)
+            }
+            if (
+                payload === null || typeof payload !== 'object' || Array.isArray(payload)
+                || !SERVER_BATCH_JOB_STATUSES.has((payload as { status?: unknown }).status)
+            ) {
+                throw new ServerBatchReadError(`Invalid ${this.label.toLowerCase()} status response`, false)
+            }
+            return payload as ServerBatchJobRecord
         })
-        if (res.status === 404) throw new ServerBatchReadError(`${this.label} job not found`, true)
-        if (!res.ok) {
-            throw new ServerBatchReadError(
-                `${this.label.toLowerCase()} status HTTP ${res.status}`,
-                res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429,
-            )
-        }
-        // A proxy/login page can answer 200 with something that is not a job
-        // row (`null`, `{"error":...}`, HTML): retry it like any status blip
-        // instead of crashing on it or failing a running batch.
-        let payload: unknown
-        try {
-            payload = await res.json()
-        } catch (error) {
-            throw new ServerBatchReadError(`Invalid ${this.label.toLowerCase()} status response: ${errorText(error)}`, false)
-        }
-        if (
-            payload === null || typeof payload !== 'object' || Array.isArray(payload)
-            || !SERVER_BATCH_JOB_STATUSES.has((payload as { status?: unknown }).status)
-        ) {
-            throw new ServerBatchReadError(`Invalid ${this.label.toLowerCase()} status response`, false)
-        }
-        return payload as ServerBatchJobRecord
     }
 
     private async fetchResult(): Promise<string> {
-        const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/stream`, {
-            headers: await authHeader(),
+        return this.withRequestTimeout('result', this.resultTimeoutMs, async (signal) => {
+            const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/stream`, {
+                headers: await authHeader(),
+                cache: 'no-store',
+                signal,
+            })
+            if (!res.ok) {
+                throw new ServerBatchReadError(
+                    `${this.label.toLowerCase()} result HTTP ${res.status}`,
+                    res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429,
+                )
+            }
+            const text = await res.text()
+            if (text.length > SERVER_BATCH_MAX_RESULT_BYTES) {
+                throw new ServerBatchReadError(`${this.label} result is too large`, true)
+            }
+            return text
         })
-        if (!res.ok) {
-            throw new ServerBatchReadError(
-                `${this.label.toLowerCase()} result HTTP ${res.status}`,
-                res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429,
-            )
-        }
-        const text = await res.text()
-        if (text.length > SERVER_BATCH_MAX_RESULT_BYTES) {
-            throw new ServerBatchReadError(`${this.label} result is too large`, true)
-        }
-        return text
     }
 
     // Deliberately ignores the server's compare-and-swap result for ordinary
@@ -529,18 +583,21 @@ export class ServerBatchJob implements ProviderBatchJob {
 
     private async claimExclusive(): Promise<'claimed' | 'not-claimed' | 'error'> {
         try {
-            const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/claim`, {
-                method: 'POST',
-                headers: await authHeader(),
+            return await this.withRequestTimeout('claim', this.claimTimeoutMs, async (signal) => {
+                const res = await this.fetchImpl(`/api/model-jobs/${encodeURIComponent(this.id)}/claim`, {
+                    method: 'POST',
+                    headers: await authHeader(),
+                    signal,
+                })
+                if (!res.ok) return 'error' as const
+                let payload: unknown
+                try {
+                    payload = await res.json()
+                } catch {
+                    return 'error' as const
+                }
+                return (payload as { claimed?: unknown } | null)?.claimed === true ? 'claimed' as const : 'not-claimed' as const
             })
-            if (!res.ok) return 'error'
-            let payload: unknown
-            try {
-                payload = await res.json()
-            } catch {
-                return 'error'
-            }
-            return (payload as { claimed?: unknown } | null)?.claimed === true ? 'claimed' : 'not-claimed'
         } catch {
             return 'error'
         }

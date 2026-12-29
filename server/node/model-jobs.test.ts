@@ -524,6 +524,32 @@ describe('model-jobs', () => {
         expect(Array.isArray((await active.json()).jobs)).toBe(true)
     })
 
+    it('sets Cache-Control: no-store on model-job list, status, result and claim responses', async () => {
+        upstream.chunks = ['data: hang\n\n']
+        upstream.delayMs = 20
+        upstream.hang = true
+        const created = await createJob({ chatId: 'chat-no-store' })
+        expect(created.status).toBe(200)
+        const jobId = created.json.jobId
+        const headers = { 'risu-auth': AUTH_TOKEN }
+        try {
+            const list = await fetch(`${base}/api/model-jobs?active=1`, { headers })
+            expect(list.headers.get('cache-control')).toContain('no-store')
+            const status = await fetch(`${base}/api/model-jobs/${jobId}`, { headers })
+            expect(status.headers.get('cache-control')).toContain('no-store')
+            expect((await status.json()).status).toBe('running')
+            const claim = await fetch(`${base}/api/model-jobs/${jobId}/claim`, { method: 'POST', headers })
+            expect(claim.headers.get('cache-control')).toContain('no-store')
+            const stream = await fetch(`${base}/api/model-jobs/${jobId}/stream`, { headers })
+            expect(stream.headers.get('cache-control')).toContain('no-store')
+            await stream.body?.cancel()
+        } finally {
+            await fetch(`${base}/api/model-jobs/${jobId}`, { method: 'DELETE', headers })
+            await waitForStatus(base, jobId, ['aborted'])
+            upstream.hang = false
+        }
+    })
+
     it('aux jobs skip the per-chat guard and never appear in the active list', async () => {
         upstream.chunks = ['data: long\n\n']
         upstream.delayMs = 20

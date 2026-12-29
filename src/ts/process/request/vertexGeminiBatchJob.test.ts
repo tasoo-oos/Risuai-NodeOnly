@@ -695,7 +695,7 @@ describe('VertexGeminiBatchJob happy path', () => {
         expect(statuses).toEqual(['queued', 'running', 'succeeded'])
         expect(submitted.job.getStatus()).toEqual({ state: 'succeeded', message: 'Vertex batch completed' })
         // Poll schedule when pollMs is unset: both polls happen in the first 5 min.
-        expect(sleeps).toEqual([10_000, 10_000])
+        expect(sleeps).toEqual([5_000, 5_000])
 
         // Every call resolved its own token.
         const tokens = calls.map((call) => call.headers.Authorization)
@@ -727,7 +727,8 @@ describe('VertexGeminiBatchJob happy path', () => {
     })
 
     test('polls at a constant interval regardless of elapsed time', async () => {
-        // No growing backoff: 10 s at submit, 30 min in, and 31 h in.
+        expect(VERTEX_BATCH_POLL_MS).toBe(5_000)
+        // No growing backoff: 5 s at submit, 30 min in, and 31 h in.
         expect(vertexBatchPollDelayMs(0)).toBe(VERTEX_BATCH_POLL_MS)
         expect(vertexBatchPollDelayMs(300_000)).toBe(VERTEX_BATCH_POLL_MS)
         expect(vertexBatchPollDelayMs(1_800_000)).toBe(VERTEX_BATCH_POLL_MS)

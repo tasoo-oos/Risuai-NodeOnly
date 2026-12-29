@@ -6,6 +6,7 @@ import path from 'node:path'
 import nodeCrypto from 'node:crypto'
 import express from 'express'
 import pkg from './model-jobs.cjs'
+import batchJobs from './batch-jobs.cjs'
 import Database from 'better-sqlite3'
 
 const { createModelJobs } = pkg as {
@@ -367,6 +368,12 @@ describe('model-jobs server-side batch jobs', () => {
         raw.pragma('wal_checkpoint(TRUNCATE)')
         raw.close()
         expect(scanFor(saveDir, secret)).toEqual([])
+    })
+})
+
+describe('server batch polling defaults', () => {
+    it('polls every 5 seconds', () => {
+        expect((batchJobs as { BATCH_POLL_MS: number }).BATCH_POLL_MS).toBe(5_000)
     })
 })
 

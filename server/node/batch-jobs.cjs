@@ -19,7 +19,7 @@
 const nodeCrypto = require('crypto');
 const { normalizeForwardHeaders } = require('./utils.cjs');
 
-const BATCH_POLL_MS = 10_000;
+const BATCH_POLL_MS = 5_000;
 const DEFAULT_ANTHROPIC_BATCH_TIMEOUT_MS = 24 * 60 * 60 * 1000 + 10 * 60 * 1000;
 const DEFAULT_VERTEX_BATCH_TIMEOUT_MS = (72 + 24) * 60 * 60 * 1000 + 10 * 60 * 1000;
 // 401 is NOT transient for a static credential (Anthropic x-api-key) and

@@ -1118,10 +1118,10 @@ describe('durable Gemini Deferred interactions', () => {
         expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL])
     })
 
-    it('uses exponential poll delay with a 30s base cap and honors longer Retry-After', () => {
+    it('uses bounded backoff with a 3s initial delay, 5s cap and honors longer Retry-After', () => {
         const adapter = createVertexDeferredAdapter({})
         const times = [undefined, undefined, 35_000, undefined, undefined].map((hint) => adapter.pollDelayMs(hint))
-        expect(times).toEqual([5000, 10_000, 35_000, 30_000, 30_000])
+        expect(times).toEqual([3000, 5000, 35_000, 5000, 5000])
     })
 
     it('retries a rate-limited GET after Retry-After without submitting again', async () => {

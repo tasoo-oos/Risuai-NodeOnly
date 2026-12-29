@@ -73,7 +73,7 @@ function isDotSegment(segment: string): boolean {
  * same cadence as a short one (no growing backoff), which keeps status
  * transitions and cancellation confirmation latency predictable.
  */
-export const VERTEX_BATCH_POLL_MS = 10_000
+export const VERTEX_BATCH_POLL_MS = 5_000
 export function vertexBatchPollDelayMs(_elapsedMs: number): number {
     return VERTEX_BATCH_POLL_MS
 }

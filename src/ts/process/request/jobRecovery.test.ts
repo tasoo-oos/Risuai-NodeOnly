@@ -994,6 +994,11 @@ describe('recovered chat is persisted', () => {
 // --- discovery --------------------------------------------------------------
 
 describe('recoverModelJobs', () => {
+    test('polls reattached batch jobs at a 3s cadence', async () => {
+        const { recovery } = await loadModules()
+        expect(recovery.JOB_POLL_INTERVAL_MS).toBe(3000)
+    })
+
     test('ignores both terminal and running auxiliary Deferred jobs during discovery', async () => {
         const { recovery, genState } = await loadModules()
         const chat = makeChat()
