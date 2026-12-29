@@ -21,7 +21,7 @@ import {
     getCurrentChat,
 } from "src/ts/storage/database.svelte";
 import { type OpenAIChat } from "../index.svelte";
-import { requestChatData } from "../request/request";
+import { requestChatData, resolveRequestJob } from "../request/request";
 import { resolveChatMaxResponseTokens, resolveClassicModelId } from "../request/modelPresetBinding";
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { chatCompletion, unloadEngine } from "../webllm";
@@ -1725,7 +1725,7 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
             subModelUrl = db.customModels?.find(m => m.id === actualModel)?.url ?? '';
         }
 
-        const response = await requestChatData(
+        const response = await resolveRequestJob(await requestChatData(
             {
                 formated,
                 bias: {},
@@ -1734,7 +1734,7 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
                 forceLocalNetwork: isLocalNetworkUrl(subModelUrl),
             },
             "memory"
-        );
+        ));
 
         if (response.type === "streaming" || response.type === "multiline") {
             throw new Error("Unexpected response type");
