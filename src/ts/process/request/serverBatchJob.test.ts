@@ -811,6 +811,57 @@ describe('ServerBatchJob', () => {
                     : { type: 'fail', result: 'Gemini Deferred tool action claim failed' })
             }
         })
+
+        test('tool-enabled final answers log raw enriched provider JSON, not the extracted text', async () => {
+            const finalJournal = {
+                id: 'interaction-final', model: 'gemini-4-argon', status: 'completed',
+                metadata: { kept: true },
+                steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"answer":"OK"}' }] }],
+                usage: { total_input_tokens: 3, total_output_tokens: 1 },
+            }
+            const logs: any[] = []
+            const { fetchImpl } = fakeFetch(({ url }) => {
+                if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(finalJournal))
+                if (url === '/api/model-jobs/job-1/claim') return json({ success: true, claimed: true })
+                throw new Error(`unexpected ${url}`)
+            })
+            const job = new ServerBatchJob('job-1', 'vertex-gemini-deferred', {
+                provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', fetchImpl,
+                sleep: async () => {}, pollMs: 1,
+                parseToolAction: () => ({ text: '', toolCalls: [], providerEcho: 'interaction-final', raw: null }),
+                extractText: () => 'EXTRACTED',
+                onRequestLog: (entry) => logs.push(entry),
+            })
+            const result = await job.waitForResponse()
+            expect(result.type).toBe('success')
+            if (result.type !== 'success') return
+            expect(result.response.text).toBe('EXTRACTED')
+            expect(logs).toHaveLength(1)
+            expect(logs[0]).toMatchObject({ success: true, responseBody: JSON.stringify(finalJournal) })
+        })
+
+        test('intermediate tool actions are never exposed in the result log', async () => {
+            const logs: any[] = []
+            const { fetchImpl } = fakeFetch(({ url }) => {
+                if (url === '/api/model-jobs/job-1') return json(jobRecord({ status: 'done', batchState: 'done' }))
+                if (url === '/api/model-jobs/job-1/stream') return new Response(JSON.stringify(actionJournal))
+                if (url === '/api/model-jobs/job-1/claim') return json({ success: true, claimed: true })
+                throw new Error(`unexpected ${url}`)
+            })
+            const job = new ServerBatchJob('job-1', 'vertex-gemini-deferred', {
+                provider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred', fetchImpl,
+                sleep: async () => {}, pollMs: 1,
+                parseToolAction: () => ({ text: '', toolCalls, providerEcho: 'interaction-1', raw: null }),
+                onRequestLog: (entry) => logs.push(entry),
+            })
+            const result = await job.waitForResponse()
+            expect(result.type).toBe('success')
+            if (result.type !== 'success') return
+            expect(result.response.toolCalls).toEqual(toolCalls)
+            expect(logs).toHaveLength(1)
+            expect(logs[0]).toMatchObject({ success: true, responseBody: '[tool actions omitted]' })
+        })
     })
 })
 

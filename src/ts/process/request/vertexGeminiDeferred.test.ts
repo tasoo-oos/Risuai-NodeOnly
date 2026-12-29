@@ -221,6 +221,31 @@ describe('Gemini Deferred wire format', () => {
         })).toThrow(/9\.75 MiB/)
     })
 
+    test('parses an enriched final journal with provider metadata and full output steps intact', () => {
+        const raw = {
+            id: 'interaction-final', model: 'gemini-4-argon', status: 'completed',
+            metadata: { provider: 'kept', extra: [1, 2] },
+            steps: [
+                { type: 'thought', summary: [{ type: 'text', text: 'thinking' }] },
+                {
+                    type: 'model_output',
+                    content: [
+                        { type: 'text', text: 'answer' },
+                        { type: 'inlineData', mimeType: 'image/png', data: 'abc' },
+                    ],
+                    stepMetadata: { kept: true },
+                },
+            ],
+            usage: { total_input_tokens: 7, total_output_tokens: 2, total_thought_tokens: 1 },
+        }
+        const parsed = parseVertexDeferredResponse(raw)
+        expect(parsed.text).toBe('answer')
+        expect(parsed.reasoning).toEqual([{ text: 'thinking' }])
+        expect(parsed.finishReason).toBe('completed')
+        expect(parsed.usage).toMatchObject({ promptTokens: 7, completionTokens: 3 })
+        expect(parsed.raw).toEqual(raw)
+    })
+
     test.each(['failed', 'requires_action', 'queued', 'cancelled'])('rejects status %s even with output text', (status) => {
         expect(() => parseVertexDeferredResponse({ status, steps: [{ type: 'model_output', content: [{ type: 'text', text: 'not a result' }] }] })).toThrow(/Gemini Deferred:/)
     })

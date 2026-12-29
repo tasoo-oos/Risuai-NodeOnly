@@ -121,20 +121,32 @@ describe('durable Gemini Deferred interactions', () => {
         } finally { db.close() }
     }
 
-    it.each(['completed', 'incomplete', 'requires_continuation'])('journals only new answer data for %s', async (status) => {
+    it.each(['completed', 'incomplete', 'requires_continuation'])('journals enriched provider metadata and only new output steps for %s', async (status) => {
         const dir = saveDir()
         const usage = { total_input_tokens: 23, total_cached_tokens: 4, total_output_tokens: 7, total_thought_tokens: 2, total_tokens: 32 }
         const thought = { type: 'thought', summary: [text('new thought')] }
+        const newThought = {
+            ...thought, signature: 'private-signature',
+            summary: [...thought.summary, { type: 'image', data: 'private-image' }],
+        }
+        const newAnswer = {
+            ...answer('new answer'), signature: 'private-output-token',
+            content: [...answer('new answer').content, { type: 'inlineData', mimeType: 'image/png', data: 'private-output-image' }],
+        }
+        const metadata = {
+            id: ID, model: MODEL, object: 'interaction',
+            created: '2026-12-29T00:00:00Z', updated: '2026-12-29T00:00:01Z',
+            continuation_token: 'private-continuation', labels: { source: 'test' },
+            usage: { ...usage, private: 'private-usage', detail: [{}] },
+        }
         const { fetchImpl, calls } = google({
             [GET]: () => json({
-                id: ID, status, input: body().input, continuation_token: 'private-continuation',
+                ...metadata, status, input: body().input,
                 steps: [
                     ...body().input.slice(0, 2), { type: 'thought', summary: [text('old thought')] }, body().input.at(-1),
                     { type: 'system_input', content: [text('hidden step')] },
-                    { ...thought, signature: 'private-signature', summary: [...thought.summary, { type: 'image', data: 'private-image' }] },
-                    { ...answer('new answer'), signature: 'private-output-token' },
+                    newThought, newAnswer,
                 ],
-                usage: { ...usage, private: 'private-usage', detail: [{}] },
             }),
         })
         const jobs = store(dir, fetchImpl)
@@ -145,7 +157,10 @@ describe('durable Gemini Deferred interactions', () => {
         expect(job.batchDeadlineAt - job.createdAt).toBe((24 * 60 + 10) * 60_000)
         expect(job.batchSubmit).toMatchObject({ url: URL, method: 'POST', status: 200, success: true })
         expect(job.batchResult).toMatchObject({ url: GET, method: 'GET', status: 200 })
-        expect(JSON.parse(fs.readFileSync(jobs.journalPath(job.id), 'utf8'))).toEqual({ status, steps: [thought, answer('new answer')], usage })
+        const journal = JSON.parse(fs.readFileSync(jobs.journalPath(job.id), 'utf8'))
+        expect(journal).toEqual({ ...metadata, status, steps: [newThought, newAnswer] })
+        expect(journal).not.toHaveProperty('input')
+        expect(JSON.stringify(journal)).not.toMatch(/prompt-private|old-private-answer|old thought|hidden step/)
         expect(dbRow(dir, job.id)).toMatchObject({ batch_credential: null, target_origin: URL })
         for (const data of [submitted, job, dbRow(dir, job.id)]) {
             const serialized = JSON.stringify(data)
@@ -172,6 +187,55 @@ describe('durable Gemini Deferred interactions', () => {
         expect(job).toMatchObject({ status: local, error })
         expect(fs.statSync(jobs.journalPath(job.id)).size).toBe(0)
         expect(JSON.stringify(dbRow(dir, job.id))).not.toMatch(/private|responseBody/)
+    })
+
+    it('fails without journaling when only non-text output remains for the new turn', async () => {
+        const dir = saveDir()
+        const { fetchImpl } = google({
+            [GET]: () => json({
+                id: ID, model: MODEL, status: 'completed', input: body().input,
+                steps: [
+                    user('old'), answer('old answer'), user('new'),
+                    { type: 'model_output', content: [{ type: 'image', data: 'private-image' }] },
+                    { type: 'thought', summary: [text('new thought')] },
+                ],
+            }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const submitted = await jobs.createBatchJob(args())
+        const job = await terminal(jobs, submitted.jobId)
+        expect(job).toMatchObject({ status: 'failed', error: 'Gemini Deferred response contained no answer text' })
+        expect(fs.statSync(jobs.journalPath(job.id)).size).toBe(0)
+        expect(JSON.stringify(dbRow(dir, job.id))).not.toMatch(/private|old answer/)
+    })
+
+    it('keeps the status, steps and usage shape consumed by parseVertexDeferredResponse', async () => {
+        const dir = saveDir()
+        const { fetchImpl } = google({
+            [GET]: () => json({
+                id: ID, model: MODEL, status: 'completed', input: body().input,
+                steps: [
+                    user('old'), answer('old answer'), user('new'),
+                    answer('final answer'),
+                ],
+                usage: { total_output_tokens: 7 },
+            }),
+        })
+        const jobs = store(dir, fetchImpl)
+        const submitted = await jobs.createBatchJob(args())
+        const job = await terminal(jobs, submitted.jobId)
+        const raw = JSON.parse(fs.readFileSync(jobs.journalPath(job.id), 'utf8'))
+        const steps = Array.isArray(raw.steps) ? raw.steps : []
+        const text = steps
+            .filter((step: any) => step?.type === 'model_output')
+            .flatMap((step: any) => Array.isArray(step.content) ? step.content : [])
+            .filter((part: any) => part?.type === 'text' && typeof part.text === 'string')
+            .map((part: any) => part.text)
+            .join('')
+        expect(text).toBe('final answer')
+        expect(raw.status).toBe('completed')
+        expect(raw.usage).toEqual({ total_output_tokens: 7 })
+        expect(steps.some((step: any) => step?.type === 'user_input')).toBe(false)
     })
 
     it('fails a mismatched GET id without journaling the other interaction', async () => {
@@ -578,9 +642,11 @@ describe('durable Gemini Deferred interactions', () => {
                 user('old'), call('previous_call'), user('new'), answer('private-intermediate'),
                 { ...call(), signature: 'private-signature' },
             ] }),
-            [`${URL}/${nextId}`]: () => json({ id: nextId, status: 'completed', steps: [
-                user('new'), call(), toolResult(), answer('the final answer'),
-            ] }),
+            [`${URL}/${nextId}`]: () => json({
+                id: nextId, model: MODEL, status: 'completed', created: '2026-12-29T00:00:00Z',
+                input: body().input,
+                steps: [user('new'), call(), toolResult(), answer('the final answer')],
+            }),
         })
         const jobs = store(dir, fetchImpl)
         const created = await jobs.createBatchJob(toolArgs())
@@ -599,7 +665,13 @@ describe('durable Gemini Deferred interactions', () => {
         const createdFollowup = await jobs.createBatchJob(continueArgs(actionJob.id))
         const final = await terminal(jobs, createdFollowup.jobId)
         expect(final.status).toBe('done')
-        expect(JSON.parse(fs.readFileSync(jobs.journalPath(final.id), 'utf8'))).toEqual({ status: 'completed', steps: [answer('the final answer')] })
+        const finalJournal = JSON.parse(fs.readFileSync(jobs.journalPath(final.id), 'utf8'))
+        expect(finalJournal).toEqual({
+            id: nextId, model: MODEL, status: 'completed', created: '2026-12-29T00:00:00Z',
+            steps: [answer('the final answer')],
+        })
+        expect(finalJournal).not.toHaveProperty('input')
+        expect(JSON.stringify(finalJournal)).not.toMatch(/prompt-private|old-private-answer|private_call_id|private-tool-result|private-call-city/)
         expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET, TOKEN_URL, URL, `${URL}/${nextId}`])
         expect(JSON.parse(calls[4].init?.body as string)).toEqual(JSON.parse(JSON.stringify(continueBody())))
         expect(JSON.stringify(dbRow(dir, final.id))).not.toMatch(/private-tool-result|private_call_id/)
@@ -710,7 +782,7 @@ describe('durable Gemini Deferred interactions', () => {
         expect(unclaimed.map((job: any) => job.id)).toContain(finalJob.id)
         expect(unclaimed.map((job: any) => job.id)).not.toContain(actionJob.id)
         expect(JSON.parse(fs.readFileSync(jobs.journalPath(finalJob.id), 'utf8'))).toEqual({
-            status: 'completed', steps: [answer('the final main answer')],
+            id: nextId, status: 'completed', steps: [answer('the final main answer')],
         })
 
         // Consumed action cannot be replayed for a sibling/final continuation.
@@ -842,7 +914,7 @@ describe('durable Gemini Deferred interactions', () => {
         const finalJob = await terminal(resumed, next.jobId)
         expect(finalJob).toMatchObject({ kind: 'main', chatId: 'main-chat', generationId: 'main-gen', status: 'done' })
         expect(JSON.parse(fs.readFileSync(resumed.journalPath(finalJob.id), 'utf8'))).toEqual({
-            status: 'completed', steps: [answer('resumed main final')],
+            id: nextId, status: 'completed', steps: [answer('resumed main final')],
         })
         expect(second.calls.filter(({ url, init }) => url === URL && init?.method === 'POST')).toHaveLength(1)
     })
@@ -1085,7 +1157,7 @@ describe('durable Gemini Deferred interactions', () => {
         const job = await terminal(resumed, submitted.jobId)
         expect(job).toMatchObject({ status: 'done', claimed: false, extractJson: 'answer' })
         expect(second.calls.map(({ url }) => url)).toEqual([TOKEN_URL, GET])
-        expect(JSON.parse(fs.readFileSync(resumed.journalPath(job.id), 'utf8'))).toEqual({ status: 'completed', steps })
+        expect(JSON.parse(fs.readFileSync(resumed.journalPath(job.id), 'utf8'))).toEqual({ id: ID, status: 'completed', steps })
     })
 
     it('rejects corrupted persisted Deferred refs, model, target and headers before OAuth on resume', async () => {

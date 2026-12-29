@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     ensureChatHydrated: vi.fn(),
     saveChatToServer: vi.fn(async () => {}),
     risuEscape: vi.fn((t: string) => t),
+    requestLogs: [] as any[],
 }))
 
 vi.mock('src/ts/plugins/plugins.svelte', () => ({
@@ -37,6 +38,19 @@ vi.mock('src/ts/alert', () => ({
 }))
 vi.mock('src/ts/parser/escape', () => ({
     risuEscape: mocks.risuEscape,
+}))
+vi.mock('src/ts/requestLog', () => ({
+    recordRequestLog: (...args: unknown[]) => { mocks.requestLogs.push(args[0]) },
+}))
+vi.mock('../templates/jsonSchema', () => ({
+    extractJSON: (text: string, selector: string) => {
+        try {
+            const value = (JSON.parse(text) as Record<string, unknown>)[selector]
+            return value === undefined ? text : String(value)
+        } catch {
+            return text
+        }
+    },
 }))
 
 const { risuEscape: realEscape } = await vi.importActual<typeof import('src/ts/parser/escape')>('src/ts/parser/escape')
@@ -186,6 +200,7 @@ function setupServer(behavior: ServerBehavior) {
 
 beforeEach(() => {
     mocks.db = { characters: [], inlayErrorResponse: true, showRequestStatus: true }
+    mocks.requestLogs.length = 0
     mocks.notifyError.mockReset()
     mocks.notifyInfo.mockReset()
     mocks.ensureChatHydrated.mockReset()
@@ -438,6 +453,9 @@ describe('recoverTerminalJob', () => {
             outputTokens: 3,
         })
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+        // Anthropic batch log behavior is unchanged: decoded text, not raw JSON.
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: 'batch answer' })
     })
 
     test('recovers a partial Deferred journal with metadata and a warning outside the assistant text', async () => {
@@ -461,6 +479,50 @@ describe('recoverTerminalJob', () => {
         expect(chat.message[0].generationInfo).toMatchObject({ inputTokens: 50, outputTokens: 7, stopReason: 'requires_continuation', truncated: true })
         expect(mocks.notifyInfo).toHaveBeenCalledWith(expect.stringMatching(/partial response.*continuation/i))
         expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+    })
+
+    test('recovered Vertex Batch logs the raw Google JSON while the chat text stays decoded', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const journal = JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'batch ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 },
+            modelVersion: 'gemini-4-argon',
+            responseId: 'provider-response-1',
+        })
+        const { claims } = setupServer({ jsonJournals: { 'job-1': journal } })
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch', batchProvider: 'vertex-gemini', adapterKind: 'google-gemini',
+            batchState: 'done', streaming: false,
+        }) as any)
+
+        expect(chat.message[0].data).toBe('batch ok')
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: journal })
+    })
+
+    test('recovered Deferred logs the enriched raw provider JSON while the chat text stays extracted', async () => {
+        const { recovery } = await loadModules()
+        const chat = makeChat()
+        mocks.db.characters = [makeChar(chat)]
+        const journal = JSON.stringify({
+            id: 'interaction-1', model: 'gemini-4-argon', status: 'completed',
+            metadata: { kept: 'provider-metadata' },
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"answer":"OK"}' }] }],
+            usage: { total_input_tokens: 5, total_output_tokens: 1 },
+        })
+        const { claims } = setupServer({ jsonJournals: { 'job-1': journal } })
+        await recovery.recoverTerminalJob(makeJob({
+            jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred',
+            batchState: 'done', streaming: false, extractJson: 'answer',
+        }) as any)
+
+        expect(chat.message[0].data).toBe('OK')
+        expect(claims()).toEqual(['/api/model-jobs/job-1/claim'])
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: journal })
     })
 
     test('restores model and token metadata on a recovered message', async () => {
@@ -953,17 +1015,16 @@ describe('recoverModelJobs', () => {
             kind: 'main', jobType: 'batch', batchProvider: 'vertex-gemini-deferred',
             adapterKind: 'vertex-gemini-deferred', streaming: false,
         } as const
+        const finalJournal = JSON.stringify({
+            status: 'completed',
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Final answer' }] }],
+        })
         const { calls, claims } = setupServer({
             unclaimed: [
                 makeJob({ ...deferred, id: 'job-action', generationId: 'gen-action', requiresAction: true }),
                 makeJob({ ...deferred, id: 'job-final', generationId: 'gen-final', batchState: 'done' }),
             ],
-            jsonJournals: {
-                'job-final': JSON.stringify({
-                    status: 'completed',
-                    steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Final answer' }] }],
-                }),
-            },
+            jsonJournals: { 'job-final': finalJournal },
         })
 
         await recovery.recoverModelJobs()
@@ -972,6 +1033,8 @@ describe('recoverModelJobs', () => {
         expect(chat.message[0].data).toBe('Final answer')
         expect(chat.message[0].generationInfo).toMatchObject({ generationId: 'gen-final' })
         expect(claims()).toEqual(['/api/model-jobs/job-final/claim'])
+        expect(mocks.requestLogs).toHaveLength(1)
+        expect(mocks.requestLogs[0]).toMatchObject({ success: true, responseBody: finalJournal })
         expect(calls.some((call) => call.url.includes('job-action'))).toBe(false)
     })
 

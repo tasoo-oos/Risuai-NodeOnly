@@ -166,6 +166,16 @@ export interface DecodedJournal {
     text: string
     finishReason?: string
     usage?: AdapterUsage
+    /** The raw non-streaming journal JSON, kept for provider-JSON result logs. */
+    journalText?: string
+}
+
+// Vertex Batch and Deferred journals are provider JSON with metadata; keep
+// that raw JSON in the recovered request-log row while chat text stays decoded.
+function keepsRawJournalResponseBody(job: ModelJobRecord): boolean {
+    if (job.streaming === true) return false
+    if (job.adapterKind === VERTEX_GEMINI_DEFERRED) return true
+    return job.adapterKind === 'google-gemini' && job.jobType === 'batch'
 }
 
 export async function decodeStreamingJournal(
@@ -416,6 +426,7 @@ function recordJobRecoveryLog(
     result: ({ ok: true } & DecodedJournal) | { ok: false, error: string },
 ): void {
     const deferred = job.adapterKind === VERTEX_GEMINI_DEFERRED
+    const rawJournalLog = keepsRawJournalResponseBody(job)
     recordRequestLog({
         timestamp: Date.now(),
         category: 'llm',
@@ -440,7 +451,9 @@ function recordJobRecoveryLog(
         durationMs: (typeof job.endedAt === 'number' && typeof job.createdAt === 'number')
             ? job.endedAt - job.createdAt
             : undefined,
-        responseBody: result.ok === true ? result.text : undefined,
+        responseBody: result.ok === true
+            ? (rawJournalLog ? (result.journalText ?? result.text) : result.text)
+            : undefined,
         errorMessage: result.ok === false ? result.error : undefined,
         // Harvested from the journal by the same adapter parsers a live run
         // uses, so a recovered generation counts in the usage statistics.
@@ -529,13 +542,18 @@ async function readJobResult(job: ModelJobRecord): Promise<({ ok: true } & Decod
             const selector = job.extractJson
             extractText = (text) => extractJSON(text, selector)
         }
+        const rawText = job.streaming ? undefined : new TextDecoder('utf-8').decode(rawBytes)
         const decoded = job.streaming
             ? await decodeStreamingJournalDetailed(job.adapterKind, streamFromBytes(rawBytes))
-            : decodeJsonJournalDetailed(job.adapterKind, new TextDecoder('utf-8').decode(rawBytes), extractText)
+            : decodeJsonJournalDetailed(job.adapterKind, rawText!, extractText)
         if (decoded.text.trim().length === 0) {
             return { ok: false, error: 'Recovered response was empty' }
         }
-        return { ok: true, ...decoded }
+        return {
+            ok: true,
+            ...decoded,
+            ...(rawText !== undefined && keepsRawJournalResponseBody(job) ? { journalText: rawText } : {}),
+        }
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }

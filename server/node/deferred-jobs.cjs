@@ -500,25 +500,20 @@ function journalPayload(payload, steps) {
     let hasAnswer = false;
     for (const step of steps) {
         if (step?.type === 'model_output') {
-            const content = textParts(step.content);
-            if (content.some((part) => part.text.trim())) hasAnswer = true;
-            if (content.length) output.push({ type: 'model_output', content });
+            if (textParts(step.content).some((part) => part.text.trim())) hasAnswer = true;
+            output.push(step);
         } else if (step?.type === 'thought') {
-            const summary = textParts(step.summary);
-            if (summary.length) output.push({ type: 'thought', summary });
+            output.push(step);
         }
     }
     if (!hasAnswer) return undefined;
 
-    const result = { status: payload.status, steps: output };
-    if (isRecord(payload.usage)) {
-        const usage = {};
-        for (const key of ['total_input_tokens', 'total_output_tokens', 'total_tokens', 'total_cached_tokens', 'total_thought_tokens']) {
-            const value = payload.usage[key];
-            if (Number.isSafeInteger(value) && value >= 0) usage[key] = value;
-        }
-        result.usage = usage;
-    }
+    // Preserve every top-level provider field (model/id/status/usage/created,
+    // updated, unknown metadata, ...), replacing steps with this turn's output
+    // steps only. The provider GET can echo the full conversation in `input`;
+    // never persist that replay because it contains prior media/tool history.
+    const result = { ...payload, steps: output };
+    delete result.input;
     return JSON.stringify(result);
 }
 

@@ -427,7 +427,10 @@ export class ServerBatchJob implements ProviderBatchJob {
                         return { type: 'fail', result: message }
                     }
                     this.emitResultLog(job, { success: true, aborted: false,
-                        responseBody: this.parseToolAction ? (response.toolCalls?.length ? '[tool actions omitted]' : response.text) : text,
+                        // Deferred tool-enabled final answers keep the raw
+                        // enriched provider journal JSON (metadata + steps);
+                        // intermediate tool journals must never be exposed.
+                        responseBody: this.parseToolAction && response.toolCalls?.length ? '[tool actions omitted]' : text,
                         usage: response.usage })
                     return { type: 'success', response }
                 }
