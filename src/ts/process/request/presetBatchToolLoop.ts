@@ -3,6 +3,7 @@ import {
     ToolLoopAbortError,
     type AdapterChatMessage,
     type AdapterReasoningPart,
+    type AdapterUsage,
     type ToolLoopDeps,
 } from 'src/ts/preset/adapter'
 import type {
@@ -110,6 +111,7 @@ export function createPresetBatchToolLoopJob<Prepared>(
             // continuation) must survive the tool loop so the main-chat
             // warning is not silently dropped.
             let lastFinishReason: string | undefined
+            let lastUsage: AdapterUsage | undefined
             try {
                 const result = await runToolLoop(options.initialMessages, {
                     maxSteps: options.maxSteps,
@@ -202,6 +204,9 @@ export function createPresetBatchToolLoopJob<Prepared>(
                             throw new Error(response.result ?? `${options.providerLabel} batch did not complete successfully`)
                         }
                         lastFinishReason = response.response.finishReason
+                        // A Deferred continuation reports the final prompt and its
+                        // cached subset. Don't sum overlapping contexts across turns.
+                        lastUsage = response.response.usage
                         if (response.response.toolCalls && response.response.toolCalls.length > 0) {
                             if (signal.aborted) {
                                 // The next turn can never be submitted, so do
@@ -228,7 +233,11 @@ export function createPresetBatchToolLoopJob<Prepared>(
                 if (abortMessage || (betweenTurns && signal.aborted)) {
                     return settle({ type: 'canceled', result: abortMessage ?? cancelMessage() })
                 }
-                return settle({ type: 'success', result, ...(lastFinishReason && { finishReason: lastFinishReason }) })
+                return settle({
+                    type: 'success', result,
+                    ...(lastFinishReason && { finishReason: lastFinishReason }),
+                    ...(lastUsage && { usage: lastUsage }),
+                })
             } catch (err) {
                 if (lastFailure) return settle(lastFailure)
                 if (err instanceof ToolLoopAbortError || signal.aborted) {

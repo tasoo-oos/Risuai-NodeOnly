@@ -751,7 +751,7 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
                 status: 'incomplete', steps: [
                     { type: 'thought', summary: [{ type: 'text', text: 'Considered.' }] },
                     { type: 'model_output', content: [{ type: 'text', text: 'Reply' }] },
-                ], usage: { total_input_tokens: 10, total_output_tokens: 2, total_thought_tokens: 3 },
+                ], usage: { total_input_tokens: 10, total_cached_tokens: 8, total_output_tokens: 2, total_thought_tokens: 3 },
             })
             if (url.endsWith('/deferred-id')) return jsonResponse({ id: 'deferred-id', status: 'done', batchResult: { url: `${jobsUrl}/google-id`, status: 200 } })
             throw new Error(`Unexpected URL ${url}`)
@@ -779,11 +779,12 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
             expect(payload.body.input.at(-1)).toEqual({ type: 'user_input', content: [{ type: 'text', text: '[Continue the last response]' }] })
             for (const key of ['apiRoot', 'headers', 'output', 'modelPath']) expect(payload).not.toHaveProperty(key)
             const result = await res.job.wait()
-            expect(result).toEqual({ type: 'success', result: '<Thoughts>\nConsidered.\n</Thoughts>\n\nReply', finishReason: 'incomplete' })
+            expect(result).toMatchObject({ type: 'success', result: '<Thoughts>\nConsidered.\n</Thoughts>\n\nReply', finishReason: 'incomplete',
+                usage: { promptTokens: 10, cachedTokens: 8 } })
             const rows = h.recordRequestLog.mock.calls.map(([row]) => row)
             expect(rows).toMatchObject([
                 { url: jobsUrl, method: 'POST', route: 'job' },
-                { url: `${jobsUrl}/google-id`, method: 'GET', route: 'job', outputTokens: 5, reasoningTokens: 3 },
+                { url: `${jobsUrl}/google-id`, method: 'GET', route: 'job', inputTokens: 10, cachedTokens: 8, outputTokens: 5, reasoningTokens: 3 },
             ])
             expect(JSON.stringify(rows)).not.toMatch(/private_key|Authorization|ya29\./i)
             expect(h.tokenCalls).toBe(0)
@@ -1021,7 +1022,9 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
     })
 
     test('runs a main tool chain on real chat/generation ids, claiming each action before MCP execution', async () => {
-        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: false }
+        h.db = { nodeOnlyServerSideRequests: true, showRequestStatus: true }
+        const { endStatus } = await import('src/ts/status/requestStatus')
+        vi.mocked(endStatus).mockClear()
         const preset = deferredPreset()
         preset.toolUse = true
         const tool = {
@@ -1041,7 +1044,7 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
         const finalJournal = {
             status: 'completed',
             steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Done.' }] }],
-            usage: { total_input_tokens: 5, total_output_tokens: 1 },
+            usage: { total_input_tokens: 5, total_cached_tokens: 4, total_output_tokens: 1 },
         }
         const originalFetch = globalThis.fetch
         globalThis.fetch = (async (input, init) => {
@@ -1069,6 +1072,10 @@ describe('requestModelPreset — Vertex Gemini Deferred', () => {
             expect(res.type).toBe('job')
             if (res.type !== 'job') throw new Error(JSON.stringify(res))
             expect(await res.job.wait()).toMatchObject({ type: 'success', result: 'Done.' })
+            expect(endStatus).toHaveBeenCalledExactlyOnceWith('main-gen', 'done', expect.objectContaining({
+                usage: { inputTokens: 5, cachedTokens: 4, responseTokens: 1 },
+            }))
+            expect(h.recordRequestLog.mock.calls.filter(([entry]) => entry.cachedTokens !== undefined)).toHaveLength(1)
 
             expect(h.callTool).toHaveBeenCalledTimes(1)
             expect(h.callTool).toHaveBeenCalledWith('Dice', { sides: 6 })

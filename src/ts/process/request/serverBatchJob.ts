@@ -310,7 +310,10 @@ export class ServerBatchJob implements ProviderBatchJob {
         return {
             type: 'success',
             result: formatReasoningParts(response.response.reasoning) + response.response.text,
-            ...(this.adapterKind === VERTEX_GEMINI_DEFERRED && { finishReason: response.response.finishReason }),
+            ...(this.adapterKind === VERTEX_GEMINI_DEFERRED && {
+                finishReason: response.response.finishReason,
+                usage: response.response.usage,
+            }),
         }
     }
 

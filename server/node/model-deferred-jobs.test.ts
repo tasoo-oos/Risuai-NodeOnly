@@ -195,7 +195,7 @@ describe('durable Gemini Deferred interactions', () => {
     })
 
     it.each([
-        ['failed', 'failed', 'Gemini Deferred interaction failed'],
+        ['failed', 'failed', 'Gemini Deferred interaction failed: Vertex returned no error details'],
         ['requires_action', 'failed', 'Gemini Deferred requires an unsupported tool action'],
         ['cancelled', 'aborted', 'Batch canceled'],
         ['private-unknown', 'failed', 'Invalid Gemini Deferred interaction status'],
@@ -274,10 +274,42 @@ describe('durable Gemini Deferred interactions', () => {
         expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
     })
 
+    it('shows the original Vertex errors[] after the shared POST and interaction retry cap', async () => {
+        const dir = saveDir()
+        const errors = [{
+            code: 'too_many_requests',
+            message: 'Resource exhausted. Please try again later. Please refer to https://cloud.google.com/vertex-ai/generative-ai/docs/error-code-429 for more details.',
+        }]
+        let creates = 0
+        const { fetchImpl, calls } = google({
+            [URL]: () => ++creates === 1 ? json({ error: { code: 429 } }, 429) : json({ id: ID }),
+            [GET]: () => json({ id: ID, status: 'failed', errors, service_tier: 'deferred', model: MODEL }),
+        })
+        const jobs = store(dir, fetchImpl, { deferredMaxAttempts: 2, deferredRetryDelayMs: 1 })
+        const result = await jobs.createBatchJob(args())
+        expect(result.submit).toMatchObject({ status: 429, success: false })
+        const job = await terminal(jobs, result.jobId)
+        const message = `Gemini Deferred interaction failed: Gemini capacity or quota exhausted; retry later: ${JSON.stringify(errors)}`
+        expect(job).toMatchObject({ status: 'failed', error: message, batchMessage: message, batchResult: { status: 200 } })
+        expect(dbRow(dir, job.id)).toMatchObject({ error: message, batch_message: message, batch_credential: null })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, URL, GET])
+    })
+
+    it('keeps multiple diagnostics and redacts secrets in errors[]', async () => {
+        const errors = [{ code: 'unknown', message: 'First' }, { message: 'Second: Bearer private-bearer', input: body().input }]
+        const { fetchImpl } = google({ [GET]: () => json({ status: 'failed', errors }) })
+        const jobs = store(saveDir(), fetchImpl)
+        const result = await jobs.createBatchJob(args())
+        const job = await terminal(jobs, result.jobId)
+        expect(job.error).toContain('First')
+        expect(job.error).toContain('Second: [REDACTED]')
+        expect(job.error).not.toContain('private')
+    })
+
     it('preserves unknown Vertex error codes and nested details in the job error, not the journal', async () => {
         const dir = saveDir()
         const error = { code: 'backend_error', message: 'Inference failed', details: [{ reason: 'INTERNAL', retry: false }] }
-        const { fetchImpl } = google({ [GET]: () => json({ id: ID, status: 'failed', error, input: body().input }) })
+        const { fetchImpl } = google({ [GET]: () => json({ id: ID, status: 'failed', errors: [], error, input: body().input }) })
         const jobs = store(dir, fetchImpl)
         const result = await jobs.createBatchJob(args())
         const job = await terminal(jobs, result.jobId)
@@ -1161,6 +1193,156 @@ describe('durable Gemini Deferred interactions', () => {
         const adapter = createVertexDeferredAdapter({})
         const times = [undefined, undefined, 35_000, undefined, undefined].map((hint) => adapter.pollDelayMs(hint))
         expect(times).toEqual([3000, 5000, 35_000, 5000, 5000])
+    })
+
+    it('matches the fixed Google retry policy and honors a longer Retry-After on create', async () => {
+        let attempts = 0
+        const { fetchImpl } = google({ [URL]: () => json({ error: 'quota' }, 429, { 'Retry-After': ++attempts === 2 ? '6' : '0' }) })
+        const adapter = createVertexDeferredAdapter({ jobsUrl: URL, body: '{}', getToken: async () => 'token', fetchImpl, now: Date.now })
+        for (let i = 1; i < 60; i++) {
+            const result = await adapter.submit()
+            expect(result.retry.delayMs).toBe(i === 2 ? 6000 : 2000)
+            expect(result.retry.message).toContain(`${i + 1}/60`)
+        }
+        await expect(adapter.submit()).rejects.toMatchObject({ status: 429, message: expect.stringContaining('quota') })
+        expect(attempts).toBe(60)
+    })
+
+    it('replaces a rate-limited interaction in the same job with identical input and the original deadline', async () => {
+        const dir = saveDir()
+        let attempts = 0
+        const { fetchImpl, calls } = google({
+            [URL]: () => json({ id: ++attempts === 1 ? ID : 'v1_second' }),
+            [GET]: () => json({ id: ID, status: 'failed', errors: [{ code: 'too_many_requests' }] }),
+            [`${URL}/v1_second`]: () => json({ id: 'v1_second', status: 'completed', steps: [answer('success')] }),
+        })
+        const jobs = store(dir, fetchImpl, { deferredRetryDelayMs: 50 })
+        const { jobId } = await jobs.createBatchJob(args())
+        const waiting = await waitUntil(() => {
+            const job = jobs.getJob(jobId)
+            return job.batchMessage?.includes('retrying') ? job : undefined
+        })
+        expect(waiting).toMatchObject({ status: 'running', batchState: 'running', batchMessage: expect.stringContaining('2/60') })
+        expect(await jobs.createBatchJob(args())).toMatchObject({ httpStatus: 409, jobId })
+        const job = await terminal(jobs, jobId)
+        expect(job).toMatchObject({ status: 'done', generationId: 'gen', batchDeadlineAt: waiting.batchDeadlineAt,
+            batchSubmit: { attempt: 2, success: true }, batchResult: { url: `${URL}/v1_second` } })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET, URL, `${URL}/v1_second`])
+        expect(calls[3].init?.body).toBe(calls[1].init?.body)
+        expect(JSON.stringify(dbRow(dir, jobId))).not.toContain('private')
+        expect(jobs.listJobs('unclaimed')).toHaveLength(1)
+    })
+
+    it.each(['submit', 'interaction'])('Stop interrupts a rate-limit wait after %s without another POST', async (phase) => {
+        const { fetchImpl, calls } = google({
+            [URL]: () => phase === 'submit' ? json({}, 429) : json({ id: ID }),
+            [GET]: () => json({ status: 'failed', error: { code: 'too_many_requests' } }),
+        })
+        const jobs = store(saveDir(), fetchImpl, { deferredRetryDelayMs: 60_000 })
+        const { jobId } = await jobs.createBatchJob(args())
+        await waitUntil(() => jobs.getJob(jobId).batchMessage?.includes('retrying') || undefined)
+        jobs.cancelBatchJob(jobId)
+        expect(await terminal(jobs, jobId)).toMatchObject({ status: 'aborted', batchCancelRequested: true })
+        expect(calls.map(({ url }) => url)).toEqual(phase === 'submit' ? [TOKEN_URL, URL] : [TOKEN_URL, URL, GET])
+    })
+
+    it('cancels the replacement interaction when Stop arrives during its create', async () => {
+        let resolve!: (response: Response) => void
+        let creates = 0
+        const { fetchImpl, calls } = google({
+            [URL]: () => ++creates === 1 ? json({ id: ID }) : new Promise<Response>((done) => { resolve = done }),
+            [GET]: () => json({ status: 'failed', errors: [{ code: 'too_many_requests' }] }),
+            [`${URL}/v1_new/cancel`]: () => json({ id: 'v1_new', status: 'cancelled' }),
+        })
+        const jobs = store(saveDir(), fetchImpl, { deferredRetryDelayMs: 1 })
+        const { jobId } = await jobs.createBatchJob(args())
+        await waitUntil(() => creates === 2 || undefined)
+        jobs.cancelBatchJob(jobId)
+        resolve(json({ id: 'v1_new' }))
+        expect(await terminal(jobs, jobId)).toMatchObject({ status: 'aborted' })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET, URL, `${URL}/v1_new/cancel`])
+    })
+
+    it('does not retry past the original Deferred deadline', async () => {
+        let now = Date.now()
+        const { fetchImpl, calls } = google({ [URL]: () => { now += 25 * 3600_000; return json({}, 429) } })
+        const jobs = store(saveDir(), fetchImpl, { now: () => now })
+        const { jobId } = await jobs.createBatchJob(args())
+        expect(await terminal(jobs, jobId)).toMatchObject({ status: 'failed', error: 'Gemini Deferred request timed out' })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL])
+    })
+
+    it('never repeats an ambiguous create following an explicit capacity failure', async () => {
+        let creates = 0
+        const { fetchImpl, calls } = google({ [URL]: () => {
+            if (++creates === 1) return json({}, 429)
+            throw new Error('private connection failure')
+        } })
+        const jobs = store(saveDir(), fetchImpl, { deferredRetryDelayMs: 1 })
+        const { jobId } = await jobs.createBatchJob(args())
+        expect(await terminal(jobs, jobId)).toMatchObject({ status: 'failed', error: 'Gemini Deferred network request failed' })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, URL])
+    })
+
+    it('retries only the already prepared tool result and never reopens the consumed action', async () => {
+        const dir = saveDir()
+        const ids = [ID, 'v1_busy', 'v1_ok']
+        const { fetchImpl, calls } = google({
+            [URL]: () => json({ id: ids.shift() }),
+            [GET]: () => json({ id: ID, status: 'requires_action', steps: [call()] }),
+            [`${URL}/v1_busy`]: () => json({ status: 'failed', steps: [call(), toolResult()], errors: [{ code: 'too_many_requests' }] }),
+            [`${URL}/v1_ok`]: () => json({ status: 'completed', steps: [call(), toolResult(), answer('final')] }),
+        })
+        const jobs = store(dir, fetchImpl, { deferredRetryDelayMs: 1 })
+        const first = await jobs.createBatchJob(mainToolArgs())
+        const action = await terminal(jobs, first.jobId)
+        expect(jobs.claimJob(action.id).claimed).toBe(true)
+        const followup = await jobs.createBatchJob(mainContinueArgs(action.id))
+        const result = await terminal(jobs, followup.jobId)
+        expect(result).toMatchObject({ status: 'done', generationId: 'main-gen', batchSubmit: { attempt: 2 } })
+        expect(await jobs.createBatchJob(mainContinueArgs(action.id))).toMatchObject({ httpStatus: 409 })
+        const posts = calls.filter(({ url }) => url === URL).map(({ init }) => init?.body)
+        expect(posts).toEqual([JSON.stringify(toolBody()), JSON.stringify(continueBody()), JSON.stringify(continueBody())])
+        expect(JSON.parse(fs.readFileSync(jobs.journalPath(result.id), 'utf8')).steps).toEqual([answer('final')])
+    })
+
+    it('rejects a replacement that points back to the same failed interaction', async () => {
+        const { fetchImpl, calls } = google({ [GET]: () => json({ status: 'failed', errors: [{ code: 'too_many_requests' }] }) })
+        const jobs = store(saveDir(), fetchImpl, { deferredRetryDelayMs: 1 })
+        const { jobId } = await jobs.createBatchJob(args())
+        expect(await terminal(jobs, jobId)).toMatchObject({ status: 'failed', error: expect.stringContaining('No valid interaction id') })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET, URL])
+    })
+
+    it.each([
+        { errors: [{ code: 'too_many_requests' }, { code: 'invalid_request' }] },
+        { errors: [{ code: 'too_many_requests' }], steps: [call()] },
+        { error: { code: 'too_many_requests' }, steps: [answer('partial')] },
+    ])('does not replay mixed failures or turns with new output (%#)', async (failure) => {
+        const { fetchImpl, calls } = google({ [GET]: () => json({ status: 'failed', ...failure }) })
+        const jobs = store(saveDir(), fetchImpl, { deferredRetryDelayMs: 1 })
+        const { jobId } = await jobs.createBatchJob(args())
+        expect(await terminal(jobs, jobId)).toMatchObject({ status: 'failed' })
+        expect(calls.map(({ url }) => url)).toEqual([TOKEN_URL, URL, GET])
+    })
+
+    it('resumes the replacement ID after restart without persisting or replaying the prompt', async () => {
+        const dir = saveDir()
+        let creates = 0
+        const first = google({
+            [URL]: () => json({ id: ++creates === 1 ? ID : 'v1_new' }),
+            [GET]: () => json({ status: 'failed', errors: [{ code: 'too_many_requests' }] }),
+            [`${URL}/v1_new`]: () => new Promise<Response>(() => {}),
+        })
+        const original = store(dir, first.fetchImpl, { deferredRetryDelayMs: 1 })
+        const { jobId } = await original.createBatchJob(args())
+        await waitUntil(() => first.calls.some(({ url }) => url === `${URL}/v1_new`) || undefined)
+        original.close()
+        expect(String(dbRow(dir, jobId).batch_meta)).not.toContain('prompt-private')
+        const second = google({ [`${URL}/v1_new`]: () => json({ status: 'failed', errors: [{ code: 'too_many_requests' }] }) })
+        const resumed = store(dir, second.fetchImpl)
+        expect(await terminal(resumed, jobId)).toMatchObject({ status: 'failed', error: expect.stringContaining('too_many_requests') })
+        expect(second.calls.map(({ url }) => url)).toEqual([TOKEN_URL, `${URL}/v1_new`])
     })
 
     it('retries a rate-limited GET after Retry-After without submitting again', async () => {

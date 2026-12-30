@@ -1,4 +1,5 @@
-import { addBadge, endStatus, markPhase } from 'src/ts/status/requestStatus'
+import { addBadge, endStatus, markPhase, type EndStatusUsage } from 'src/ts/status/requestStatus'
+import type { AdapterUsage } from 'src/ts/preset/adapter/types'
 import type { ProviderJobResult, ProviderJobStatus, ProviderRequestJob } from './providerJob'
 import { decorateJob } from './providerJob'
 import { safeStatus } from './safeStatus'
@@ -69,6 +70,12 @@ function isPublishableCancelStatus(status: ProviderJobStatus): boolean {
     return status.state === 'cancel-requested'
 }
 
+// Use the provider's prompt count, not the job's pre-submit token estimate.
+export function deferredStatusUsage(usage: AdapterUsage | void): EndStatusUsage | undefined {
+    if (!usage) return undefined
+    return { inputTokens: usage.promptTokens, cachedTokens: usage.cachedTokens, responseTokens: usage.completionTokens }
+}
+
 export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string, deferred = false): ProviderRequestJob {
     const publish = (status: ProviderJobStatus) => publishBatchStatus(genId, status, deferred)
     const finishMappedResult = (result: ProviderJobResult) => {
@@ -77,7 +84,7 @@ export function wrapBatchStatusJob(job: ProviderRequestJob, genId: string, defer
                 const warning = deferred ? deferredPartialWarning(result.finishReason) : undefined
                 if (warning) addBadge(genId, { key: 'batch', text: warning, tone: 'warn' })
                 else publish({ state: 'succeeded' })
-                endStatus(genId, 'done', { now: Date.now() })
+                endStatus(genId, 'done', { now: Date.now(), usage: deferred ? deferredStatusUsage(result.usage) : undefined })
             })
         } else if (result.type === 'canceled') {
             safeStatus(() => publish({ state: 'canceled', message: result.result }))
