@@ -1035,6 +1035,8 @@ function createModelJobs(opts = {}) {
                     tool: meta.tool,
                     previousInteractionId: continuation?.interactionId,
                     initialPollMs: opts.batchPollMs !== undefined ? batchPollMs : undefined,
+                    retryDelayMs: opts.deferredRetryDelayMs,
+                    maxAttempts: opts.deferredMaxAttempts,
                     ...tokenProvider,
                     fetchImpl,
                     now,
@@ -1164,7 +1166,15 @@ function createModelJobs(opts = {}) {
         else runner.wakePending = true;
     }
 
-    async function runBatchLoop(jobId, meta, credential, adapter, runner) {
+    function recordSubmission(jobId, meta, submitted) {
+        meta.ref = submitted.ref;
+        // The last poll of an earlier, exhausted interaction is not a result
+        // for its replacement. Persist the new reference before polling it.
+        meta.log = { submit: { ...submitted.log, success: !submitted.retry } };
+        if (!closed) writeBatchMeta(jobId, meta);
+    }
+
+    async function runBatchLoop(jobId, meta, adapter, runner, retry) {
         // Poll and result-read failures have separate windows. Sharing one
         // counter let a successful poll on the next tick erase a result-read
         // failure, so a permanently failing GCS/results read retried until the
@@ -1202,6 +1212,41 @@ function createModelJobs(opts = {}) {
                     if (runner.cancelRequestedAt == null) {
                         runner.cancelRequestedAt = row.batch_cancel_requested_at;
                     }
+                }
+                if (retry) {
+                    // Either the POST was rejected or the old interaction is
+                    // already terminal. There is nothing to cancel while waiting.
+                    if (!runner.cancelRequested) {
+                        setBatchState(jobId, 'running', retry.message);
+                        await sleepRunner(runner, deadlineAt, retry.delayMs);
+                    }
+                    if (closed) return;
+                    const latest = stmtGet.get(jobId);
+                    if (!latest || latest.status !== 'running') return;
+                    const canceled = runner.cancelRequested || latest.batch_cancel_requested_at != null;
+                    if (canceled || now() >= deadlineAt) {
+                        finalizeBatch(jobId, canceled ? 'aborted' : 'failed', canceled ? 'Batch canceled' : adapter.timeoutMessage,
+                            { meta, resultLog: meta.log?.last });
+                        return;
+                    }
+                    let submitted;
+                    try {
+                        // Like the initial POST, let an in-flight create return
+                        // its ID so Stop can cancel the correct interaction.
+                        submitted = await batchStep((signal) => adapter.submit(signal), { deadlineAt, timeoutMs: batchSubmitTimeoutMs });
+                    } catch (error) {
+                        if (closed) return;
+                        const message = error === BATCH_STEP_DEADLINE ? adapter.timeoutMessage
+                            : error instanceof Error ? error.message : String(error);
+                        if (error?.log) meta.log = { submit: { ...error.log, success: false, error: message } };
+                        finalizeBatch(jobId, runner.cancelRequested ? 'aborted' : 'failed',
+                            runner.cancelRequested ? 'Batch canceled' : message, { meta, resultLog: error?.log });
+                        return;
+                    }
+                    if (closed) return;
+                    recordSubmission(jobId, meta, submitted);
+                    retry = submitted.retry;
+                    continue;
                 }
                 const cancel = (signal) => adapter.cancel(meta.ref, signal);
                 const canCancel = !runner.cancelDelivered && (runner.cancelRetryAt == null || now() >= runner.cancelRetryAt);
@@ -1281,6 +1326,10 @@ function createModelJobs(opts = {}) {
                 }
 
                 if (poll.kind === 'failed') {
+                    if (poll.retry && !runner.cancelRequested) {
+                        retry = poll.retry;
+                        continue;
+                    }
                     finalizeBatch(
                         jobId,
                         runner.cancelRequested ? 'aborted' : 'failed',
@@ -1380,7 +1429,7 @@ function createModelJobs(opts = {}) {
         }
     }
 
-    function startBatchRunner(jobId, meta, credential, adapter, cancelRequested) {
+    function startBatchRunner(jobId, meta, adapter, cancelRequested, retry) {
         if (activeBatchRunners.has(jobId)) return;
         const runner = {
             cancelRequested: cancelRequested === true,
@@ -1390,7 +1439,7 @@ function createModelJobs(opts = {}) {
             wakePending: false,
         };
         activeBatchRunners.set(jobId, runner);
-        void runBatchLoop(jobId, meta, credential, adapter, runner).catch((error) => {
+        void runBatchLoop(jobId, meta, adapter, runner, retry).catch((error) => {
             if (logger) logger.error('[model-jobs] batch runner crashed', error);
             // A throw here would be an unhandled rejection (process crash).
             try {
@@ -1424,9 +1473,8 @@ function createModelJobs(opts = {}) {
     });
 
     // Validate, insert the row, submit to the provider and start the poll loop.
-    // Submission is synchronous so the caller learns whether the batch was
-    // accepted in the same request (and can log the provider acknowledgement);
-    // polling then continues in the background for as long as the batch lives.
+    // Return the first submission's acknowledgement synchronously. Polling and
+    // retries of explicitly rate-limited Deferred requests run in the background.
     async function createBatchJob(arg) {
         const chatId = typeof arg.chatId === 'string' ? arg.chatId : '';
         if (!chatId) return invalidArg('chatId is required');
@@ -1552,8 +1600,7 @@ function createModelJobs(opts = {}) {
             return { error: message, httpStatus: 502, jobId, submit: log };
         }
 
-        meta.ref = submitted.ref;
-        meta.log = { ...(meta.log ?? {}), submit: { ...submitted.log, success: true } };
+        recordSubmission(jobId, meta, submitted);
         if (closed) {
             // The process is shutting down and the DB handle is gone. Report
             // the accepted provider job; the next boot cannot reattach it, so
@@ -1565,13 +1612,14 @@ function createModelJobs(opts = {}) {
         // 'submitted' and starting the runner as if nothing happened.
         const latest = stmtGet.get(jobId);
         const cancelRequested = latest?.batch_cancel_requested_at != null;
-        writeBatchMeta(jobId, meta);
         setBatchState(
             jobId,
             cancelRequested ? 'cancel-requested' : 'submitted',
             cancelRequested ? 'Cancel requested; waiting for the provider' : 'Batch submitted',
         );
-        startBatchRunner(jobId, meta, credential, adapter, cancelRequested);
+        // A rejected Deferred POST may be waiting for capacity. Return the
+        // local job now so the client can observe and stop that wait.
+        startBatchRunner(jobId, meta, adapter, cancelRequested, submitted.retry);
         return { jobId, submit: meta.log.submit };
     }
 
@@ -1654,7 +1702,7 @@ function createModelJobs(opts = {}) {
                 });
                 continue;
             }
-            startBatchRunner(row.id, meta, credential, adapter, row.batch_cancel_requested_at != null);
+            startBatchRunner(row.id, meta, adapter, row.batch_cancel_requested_at != null);
         }
     }
 
@@ -1868,8 +1916,7 @@ function createModelJobs(opts = {}) {
         }));
 
         // Durable job creation (Anthropic Message Batches / Vertex Batch and
-        // Deferred). Submission is synchronous, so a rejected submit is
-        // reported in this response.
+        // Deferred). A retryable Deferred rejection also returns a live job ID.
         app.post('/api/model-jobs/batch', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             try {

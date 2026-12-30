@@ -16,6 +16,7 @@ import { authHeader, isShortJobBody } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
 import { parseSseStream } from 'src/ts/preset/adapter/sse'
 import { asyncRequestStatusText, deferredPartialWarning } from './requestStatusText'
+import { deferredStatusUsage } from './batchStatusJob'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
@@ -589,7 +590,7 @@ function fillPartialMessage(loc: LocatedChat, index: number, text: string): bool
     return true
 }
 
-const recoveringJobs = new Map<string, Promise<void>>()
+const recoveringJobs = new Map<string, Promise<AdapterUsage | void>>()
 
 function findExistingGenerationIndex(loc: LocatedChat, generationId?: string): number {
     return generationId
@@ -660,7 +661,7 @@ function replaceInlineError(
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
-export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
+export async function recoverTerminalJob(job: ModelJobRecord): Promise<AdapterUsage | void> {
     if (job.kind === 'aux' || job.requiresAction === true) return
     const existing = recoveringJobs.get(job.id)
     if (existing) return existing
@@ -732,7 +733,7 @@ async function handleMissingChat(job: ModelJobRecord): Promise<void> {
     await claimJob(job.id)
 }
 
-async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
+async function recoverTerminalJobInner(job: ModelJobRecord): Promise<AdapterUsage | void> {
     // A LIVE send still owns this chat: the job finished server-side while the
     // tab was frozen and its stream is still replaying/reattaching (discovery
     // fires on tab-return mid-send). The live path fills the message, runs the
@@ -956,6 +957,7 @@ async function recoverTerminalJobInner(job: ModelJobRecord): Promise<void> {
         if (warning) notifyInfo(warning)
     }
     if (job.jobType === 'batch') clearPendingSend(job.chatId)
+    if (result.ok) return result.usage
 }
 
 // --- running jobs -----------------------------------------------------------
@@ -1076,7 +1078,7 @@ async function pollRunningJob(
         lastBatchBadge = badge
         publishRecoveredBatchStatus(statusId, current, cancelRequested)
     }
-    const finish = (outcome: 'done' | 'failed' | 'aborted', error?: string) => {
+    const finish = (outcome: 'done' | 'failed' | 'aborted', error?: string, usage?: AdapterUsage | void) => {
         if (isBatch && !deferIfArchived(job.chatId)) clearPendingSend(job.chatId)
         // Only release the guard if it is still OUR registration (a completed
         // recovery must not end a generation the user started afterwards).
@@ -1095,7 +1097,9 @@ async function pollRunningJob(
                         tone: 'warn',
                     }))
             }
-            safeStatus(() => endStatus(statusId, outcome, { now: Date.now(), error }))
+            safeStatus(() => endStatus(statusId, outcome, {
+                now: Date.now(), error, usage: deferred ? deferredStatusUsage(usage) : undefined,
+            }))
         }
     }
     abortSignal?.addEventListener('abort', () => {
@@ -1198,15 +1202,16 @@ async function pollRunningJob(
             if (terminalSeenAt === undefined) terminalSeenAt = Date.now()
             if (Date.now() - terminalSeenAt < BATCH_TERMINAL_HANDOFF_MS) continue
         }
+        let usage: AdapterUsage | void = undefined
         if (current.status !== 'aborted') {
             try {
-                await recoverTerminalJob({ ...job, ...current })
+                usage = await recoverTerminalJob({ ...job, ...current })
             } catch (err) {
                 console.warn('[ModelJobRecovery] slot-in after poll failed', job.id, err)
                 diag(`poll ${job.id.slice(0, 8)}: slot-in threw`, String(err))
             }
         }
-        finish(current.status, current.status === 'failed' ? current.error : undefined)
+        finish(current.status, current.status === 'failed' ? current.error : undefined, usage)
         return
     }
     // Deadline can only expire when the status endpoint was unreachable the

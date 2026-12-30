@@ -1586,6 +1586,29 @@ describe('attachRunningJob', () => {
         status.stopStatusTimer()
     })
 
+    test('a reattached Deferred job uses the journal counts for the toast and a single recovery log', async () => {
+        vi.useFakeTimers()
+        const { recovery, status } = await loadModules()
+        mocks.db.characters = [makeChar(makeChat())]
+        const batch = {
+            jobType: 'batch', batchProvider: 'vertex-gemini-deferred', adapterKind: 'vertex-gemini-deferred',
+            streaming: false, inputTokens: 141165, outputTokens: 16384,
+        }
+        setupServer({
+            jsonJournals: { 'job-1': JSON.stringify({
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Reply' }] }],
+                usage: { total_input_tokens: 134291, total_cached_tokens: 132242, total_output_tokens: 3 },
+            }) },
+            jobStates: { 'job-1': [makeJob({ ...batch, status: 'done', batchState: 'done' })] },
+        })
+        recovery.attachRunningJob(makeJob({ ...batch, status: 'running', batchState: 'running' }) as any)
+        await vi.advanceTimersByTimeAsync(recovery.BATCH_TERMINAL_HANDOFF_MS + 2 * recovery.JOB_POLL_INTERVAL_MS)
+        const counts = { inputTokens: 134291, cachedTokens: 132242 }
+        expect(get(status.requestStatuses).get('gen-1')).toMatchObject({ ...counts, phase: 'done', responseTokens: 3 })
+        expect(mocks.requestLogs).toMatchObject([{ ...counts, outputTokens: 3, success: true }])
+        status.stopStatusTimer()
+    })
+
     test('a finished batch claimed by another tab during the hand-off grace is not slotted in', async () => {
         vi.useFakeTimers()
         const { recovery, genState, status } = await loadModules()

@@ -17,7 +17,7 @@ export interface ProviderJobStatus {
 }
 
 export type ProviderJobResult =
-    | { type: 'success'; result: string; finishReason?: string }
+    | { type: 'success'; result: string; finishReason?: string; usage?: AdapterChatResponse['usage'] }
     | { type: 'fail'; result: string }
     | { type: 'canceled'; result?: string }
 

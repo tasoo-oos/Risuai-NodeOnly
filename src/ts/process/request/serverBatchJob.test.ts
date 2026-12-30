@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
+import { get } from 'svelte/store'
+import { clearStatus, requestStatuses, startStatus, stopStatusTimer } from 'src/ts/status/requestStatus'
+import { wrapBatchStatusJob } from './batchStatusJob'
 
 vi.mock('src/ts/globalApi.svelte', () => ({
     forageStorage: { createAuth: async () => 'test-auth' },
@@ -85,6 +88,33 @@ afterEach(() => {
 })
 
 describe('ServerBatchJob', () => {
+    test.each([132242, 0, undefined])('publishes reported Deferred cache usage (%s) only on mapped success', async (cached) => {
+        const provider = 'vertex-gemini-deferred'
+        const { fetchImpl } = fakeFetch(({ url }) => {
+            if (url.endsWith('/stream')) return json({
+                status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Reply' }] }],
+                usage: { total_input_tokens: 134291, total_cached_tokens: cached, total_output_tokens: 2, total_thought_tokens: 1 },
+            })
+            if (url.endsWith('/claim')) return json({ success: true, claimed: true })
+            return json(jobRecord({ adapterKind: provider, batchProvider: provider, status: 'done', inputTokens: 141165 }))
+        })
+        const server = new ServerBatchJob('job-1', provider, { provider, adapterKind: provider, fetchImpl })
+        const job = wrapBatchStatusJob(server, 'gen-1', true)
+        startStatus('gen-1', { kind: 'main', label: 'Gemini', phase: 'waiting', now: Date.now() })
+        try {
+            const result = await job.wait({ deferSuccessStatus: true })
+            expect(get(requestStatuses).get('gen-1')?.inputTokens).toBeUndefined()
+            job.finishMappedResult?.(result)
+            const entry = get(requestStatuses).get('gen-1')!
+            expect(entry).toMatchObject({ phase: 'done', inputTokens: 134291, responseTokens: 3 })
+            expect(entry.cachedTokens).toBe(cached)
+            if (cached) expect(Math.round(entry.cachedTokens! / entry.inputTokens! * 100)).toBe(98)
+        } finally {
+            clearStatus('gen-1')
+            stopStatusTimer()
+        }
+    })
+
     test('the default browser fetch can poll, read, claim and cancel Deferred jobs without a reload', async () => {
         const provider = 'vertex-gemini-deferred'
         const { fetchImpl, calls } = fakeFetch(({ url }) => {

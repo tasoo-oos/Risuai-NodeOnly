@@ -578,7 +578,7 @@ const HTTP_HINTS = {
     401: 'check the service account credentials',
     403: 'check that the service account has Vertex AI access in this project',
     404: 'the interaction was not found or has expired',
-    429: 'the project exceeded a Gemini quota',
+    429: 'Gemini capacity or quota exhausted; retry later',
 };
 
 const TERMINAL_HINTS = new Map([
@@ -595,20 +595,38 @@ const REDACTED_ERROR_FIELDS = new Set([
     'privatekey', 'password', 'credential', 'credentials', 'request', 'input', 'systeminstruction', 'steps',
 ]);
 
-// Job errors are persisted and shown in the client. Include Vertex's error
-// (including unfamiliar codes and details), never the full interaction or HTML.
-function providerFailure(prefix, hint, error, redact) {
+// An HTTP 200 interaction can fail with an errors[] array. HTTP errors and
+// some gateways use error instead. Persist only the diagnostics, not the interaction.
+function providerFailure(payload, redact, httpStatus) {
+    const error = Array.isArray(payload?.errors) && payload.errors.length ? payload.errors : payload?.error;
+    const code = Array.isArray(error) ? error[0]?.code : error?.code;
+    const prefix = httpStatus ? `Gemini Deferred HTTP ${httpStatus}` : 'Gemini Deferred interaction failed';
+    const hint = httpStatus ? HTTP_HINTS[httpStatus] : TERMINAL_HINTS.get(code);
     const message = hint ? `${prefix}: ${hint}` : prefix;
-    if (error == null || !isSafeJson(error)) return message;
+    if (error == null) return httpStatus ? message : `${message}: Vertex returned no error details`;
+    if (!isSafeJson(error)) return `${message}: unsupported provider error structure`;
     const detail = redact(JSON.stringify(error, (key, value) =>
         REDACTED_ERROR_FIELDS.has(key.replace(/[-_]/g, '').toLowerCase()) ? '[REDACTED]' : value));
     if (detail.length > MAX_ERROR_CHARS) return `${message}: ${detail.slice(0, MAX_ERROR_CHARS)}… [truncated]`;
     return `${message}: ${detail}`;
 }
 
-function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate, initialPollMs = 3000 }) {
+function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInteractionId, fetchImpl, now, getToken, invalidate,
+    initialPollMs = 3000, retryDelayMs = 2000, maxAttempts = 60 }) {
     let nextPollMs = initialPollMs;
+    let attempts = 0;
+    const interactionIds = new Set(previousInteractionId ? [previousInteractionId] : []);
     const answered = tool && new Set(tool.answered);
+    // Mirror the Google preset retry policy (including the initial POST). A
+    // resumed job has its interaction ID but deliberately no saved prompt.
+    function rateLimitRetry(retryAfter) {
+        if (body === undefined || attempts >= maxAttempts) return undefined;
+        return {
+            delayMs: Math.max(retryDelayMs, retryAfter),
+            message: `Gemini Deferred: rate limited, retrying (attempt ${attempts + 1}/${maxAttempts})`,
+        };
+    }
+
     // Caller headers for the configured gateway only (validated by the job
     // layer). Never forwarded to the OAuth token exchange.
     const customHeaders = isRecord(headers) ? headers : {};
@@ -669,7 +687,13 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
         } catch { /* Non-JSON failures still have an HTTP status; cancel may return no body. */ }
         if (!response.ok) {
             if (status === 401) invalidate();
-            const message = providerFailure(`Gemini Deferred HTTP ${status}`, HTTP_HINTS[status], payload?.error, redact);
+            const message = providerFailure(payload, redact, status);
+            // Only a definitive rejection of the create is safe to resend.
+            // GET 429s still retry the same poll, never the submission.
+            if (status === 429 && method === 'POST' && !cancel && payload?.id == null) {
+                const retry = rateLimitRetry(retryAfter);
+                if (retry) return { log: { ...log, error: message }, retry };
+            }
             const error = new BatchRequestError(message, {
                 status, transient: status === 401 || isTransientStatus(status), log,
             });
@@ -695,12 +719,17 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
 
         async submit(signal) {
             if (body === undefined) throw new BatchRequestError('No Gemini Deferred submit payload');
-            const payloadBody = body;
-            body = undefined;
-            const { payload, log } = await call(jobsUrl, 'POST', signal, payloadBody);
-            if (!validInteractionId(payload.id) || payload.id === previousInteractionId || redact(payload.id) !== payload.id) {
+            // Keep only this turn's already validated wire body in memory. A
+            // retry must not re-run hooks or execute a previous tool again.
+            attempts++;
+            const { payload, log, retry } = await call(jobsUrl, 'POST', signal, body);
+            if (attempts > 1) log.attempt = attempts;
+            if (retry) return { retry, log };
+            if (!validInteractionId(payload.id) || interactionIds.has(payload.id) || redact(payload.id) !== payload.id) {
                 throw new BatchRequestError('No valid interaction id returned from Gemini Deferred', { log });
             }
+            interactionIds.add(payload.id);
+            nextPollMs = initialPollMs;
             return { ref: { interactionId: payload.id }, log };
         },
 
@@ -736,9 +765,12 @@ function createVertexDeferredAdapter({ jobsUrl, headers, body, tool, previousInt
                         : { kind: 'failed', message: 'Gemini Deferred returned an invalid or unsupported tool action', log };
                 }
                 case 'failed': {
-                    const hint = TERMINAL_HINTS.get(payload.error?.code);
-                    const message = providerFailure('Gemini Deferred interaction failed', hint, payload.error, redact);
-                    return { kind: 'failed', message, log };
+                    const errors = Array.isArray(payload.errors) ? payload.errors : [];
+                    const causes = payload.error == null ? errors : [...errors, payload.error];
+                    const limited = causes.length > 0 && causes.every((e) => e?.code === 'too_many_requests')
+                        && newSteps(payload, answered).length === 0;
+                    const retry = limited ? rateLimitRetry(retryAfter) : undefined;
+                    return { kind: 'failed', message: providerFailure(payload, redact), log, retry };
                 }
                 default:
                     return { kind: 'failed', message: 'Invalid Gemini Deferred interaction status', log };
